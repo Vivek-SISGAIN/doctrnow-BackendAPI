@@ -21,7 +21,7 @@ function internalHeaders() {
  * Query: { appointmentId, transactionId, actorRole, reasonCodeOverride }
  */
 async function previewCancellationRefund(req, res) {
-  const { appointmentId, transactionId, actorRole = 'PATIENT', reasonCodeOverride } = req.query;
+  const { appointmentId, transactionId, actorRole = 'PATIENT', reasonCodeOverride, slotStartTime } = req.query;
 
   if (!appointmentId && !transactionId) {
     return res.status(400).json({ success: false, message: 'appointmentId or transactionId is required.' });
@@ -34,13 +34,28 @@ async function previewCancellationRefund(req, res) {
   });
 
   if (!transaction) {
-    return res.status(404).json({ success: false, message: 'Transaction not found.' });
+    return res.status(200).json({
+      success: true,
+      data: {
+        eligible: true,
+        reasonCategory: 'NO_PAYMENT_TRANSACTION',
+        refundableAmount: 0,
+        deductionAmount: 0,
+        refundPercent: 0,
+        grossAmount: 0,
+        currency: 'AED',
+        outcomeStatus: 'APPROVED',
+        summaryMessage: 'No paid transaction recorded for this consultation. Cancellation is free.',
+        policySnapshot: null,
+      },
+    });
   }
 
   // Fetch appointment slot details if available
   let appointment = {
     id: transaction.appointmentId,
     policySnapshot: transaction.policySnapshot,
+    slot: slotStartTime ? { startTime: slotStartTime } : undefined,
   };
 
   if (APPOINTMENT_URL && transaction.appointmentId) {
@@ -61,6 +76,10 @@ async function previewCancellationRefund(req, res) {
     }
   }
 
+  if (slotStartTime && (!appointment.slot || !appointment.slot.startTime)) {
+    appointment.slot = { startTime: slotStartTime };
+  }
+
   const evaluation = evaluateCancellationRefund({
     appointment,
     transaction,
@@ -78,6 +97,9 @@ async function previewCancellationRefund(req, res) {
       grossAmount: Number(transaction.grossAmount),
       currency: transaction.currency.toUpperCase(),
       paymentStatus: transaction.status,
+      cardBrand: transaction.cardBrand || null,
+      cardLast4: transaction.cardLast4 || null,
+      paymentMethodType: transaction.paymentMethodType || 'card',
     },
   });
 }
@@ -88,7 +110,7 @@ async function previewCancellationRefund(req, res) {
  * Body: { appointmentId, cancelledBy, cancellationReason, slotStartTime }
  */
 async function handleAppointmentCancellationRefund(req, res) {
-  const { appointmentId, cancelledBy = 'PATIENT', cancellationReason, slotStartTime } = req.body;
+  const { appointmentId, cancelledBy = 'PATIENT', cancellationReason, slotStartTime, reasonCodeOverride } = req.body;
 
   if (!appointmentId) {
     return res.status(400).json({ success: false, message: 'appointmentId is required.' });
@@ -127,6 +149,7 @@ async function handleAppointmentCancellationRefund(req, res) {
     transaction,
     actorRole: cancelledBy,
     requestTime: new Date(),
+    reasonCodeOverride,
   });
 
   if (!evaluation.eligible || evaluation.refundableAmount <= 0) {

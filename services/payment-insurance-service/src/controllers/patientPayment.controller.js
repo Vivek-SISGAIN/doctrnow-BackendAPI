@@ -52,7 +52,7 @@ async function listPatientTransactions(req, res) {
   const patient = requirePatient(req, res);
   if (!patient) return;
 
-  const { status, consultationType, startDate, endDate } = req.query;
+  const { status, consultationType, startDate, endDate, search, sort } = req.query;
   const { page, limit, skip, take } = getPagination(req, 10, 50);
 
   const candidateIds = await resolvePatientCandidateIds(req, patient.patientId);
@@ -60,8 +60,14 @@ async function listPatientTransactions(req, res) {
     patientId: candidateIds.length === 1 ? candidateIds[0] : { in: candidateIds },
   };
 
-  if (status) {
-    where.status = (status === 'PAID' ? 'SUCCESS' : status);
+  if (status && status !== 'ALL') {
+    if (status === 'PAID') {
+      where.status = { in: ['SUCCESS', 'PAID'] };
+    } else if (status === 'REFUNDED') {
+      where.status = { in: ['REFUNDED', 'PARTIALLY_REFUNDED'] };
+    } else {
+      where.status = status;
+    }
   }
 
   if (consultationType) {
@@ -70,11 +76,43 @@ async function listPatientTransactions(req, res) {
 
   if (startDate || endDate) {
     where.createdAt = {};
-    if (startDate) where.createdAt.gte = new Date(startDate);
-    if (endDate) where.createdAt.lte = new Date(endDate);
+    if (startDate) {
+      const s = startDate.length === 10 ? `${startDate}T00:00:00.000Z` : startDate;
+      where.createdAt.gte = new Date(s);
+    }
+    if (endDate) {
+      const e = endDate.length === 10 ? `${endDate}T23:59:59.999Z` : endDate;
+      where.createdAt.lte = new Date(e);
+    }
   }
 
-  const [transactions, totalCount] = await Promise.all([
+  if (search && search.trim()) {
+    const term = search.trim();
+    where.AND = where.AND || [];
+    where.AND.push({
+      OR: [
+        { doctorName: { contains: term, mode: 'insensitive' } },
+        { doctorSpecialty: { contains: term, mode: 'insensitive' } },
+        { hospitalName: { contains: term, mode: 'insensitive' } },
+        { appointmentId: { contains: term, mode: 'insensitive' } },
+        { id: { contains: term, mode: 'insensitive' } },
+        { cardLast4: { contains: term } },
+      ],
+    });
+  }
+
+  let orderBy = { createdAt: 'desc' };
+  if (sort === 'oldest') {
+    orderBy = { createdAt: 'asc' };
+  } else if (sort === 'amount-desc') {
+    orderBy = { grossAmount: 'desc' };
+  } else if (sort === 'amount-asc') {
+    orderBy = { grossAmount: 'asc' };
+  } else if (sort === 'newest') {
+    orderBy = { createdAt: 'desc' };
+  }
+
+  const [transactions, totalCount, allPatientTxns] = await Promise.all([
     prisma.transaction.findMany({
       where,
       include: {
@@ -91,12 +129,50 @@ async function listPatientTransactions(req, res) {
           },
         },
       },
-      orderBy: { createdAt: 'desc' },
+      orderBy,
       skip,
       take,
     }),
     prisma.transaction.count({ where }),
+    prisma.transaction.findMany({
+      where: {
+        patientId: candidateIds.length === 1 ? candidateIds[0] : { in: candidateIds },
+      },
+      select: {
+        status: true,
+        grossAmount: true,
+        refunds: {
+          select: { amount: true, status: true },
+        },
+      },
+    }),
   ]);
+
+  let totalNetSpent = 0;
+  let totalRefundsAmount = 0;
+  let completedCount = 0;
+  let partialCount = 0;
+  let refundedCount = 0;
+  let pendingCount = 0;
+
+  for (const t of allPatientTxns) {
+    const refunded = (t.refunds || [])
+      .filter((r) => ['PROCESSED', 'PROCESSING', 'SUBMITTED_TO_PSP', 'COMPLETED', 'PENDING'].includes(r.status))
+      .reduce((sum, r) => sum + Number(r.amount), 0);
+    totalRefundsAmount += refunded;
+
+    if (t.status === 'SUCCESS' || t.status === 'PAID') {
+      completedCount++;
+      totalNetSpent += Math.max(0, Number(t.grossAmount) - refunded);
+    } else if (t.status === 'PARTIALLY_REFUNDED') {
+      partialCount++;
+      totalNetSpent += Math.max(0, Number(t.grossAmount) - refunded);
+    } else if (t.status === 'REFUNDED') {
+      refundedCount++;
+    } else if (t.status === 'PENDING') {
+      pendingCount++;
+    }
+  }
 
   // Clean presentation for patient (hide internal platform commission & hospital net amounts)
   const formatted = transactions.map((t) => {
@@ -147,7 +223,16 @@ async function listPatientTransactions(req, res) {
         page,
         limit,
         total: totalCount,
-        totalPages: Math.ceil(totalCount / limit),
+        totalPages: Math.ceil(totalCount / limit) || 1,
+      },
+      summary: {
+        totalNetSpent,
+        totalRefundsAmount,
+        completedCount,
+        partialCount,
+        refundedCount,
+        pendingCount,
+        totalCount: allPatientTxns.length,
       },
     },
   });

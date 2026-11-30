@@ -220,9 +220,10 @@ async function getAdminTransactionById(req, res) {
 async function getAdminStats(req, res) {
   if (!requireSuperAdmin(req, res)) return;
 
-  const { startDate, endDate } = req.query;
+  const { startDate, endDate, hospitalId } = req.query;
 
   const where = {};
+  if (hospitalId) where.hospitalId = hospitalId;
   if (startDate || endDate) {
     where.createdAt = {};
     if (startDate) where.createdAt.gte = new Date(startDate);
@@ -247,19 +248,24 @@ async function getAdminStats(req, res) {
     }),
     prisma.commissionInvoice.groupBy({
       by: ['status'],
+      where: hospitalId ? { hospitalId } : undefined,
       _sum: { totalDue: true },
       _count: true,
     }),
     prisma.refund.aggregate({
       where: {
         status: { in: ['PROCESSED', 'PROCESSING', 'SUBMITTED_TO_PSP', 'COMPLETED', 'PENDING'] },
+        ...(hospitalId ? { transaction: { hospitalId } } : {}),
         ...(startDate || endDate ? { createdAt: where.createdAt } : {}),
       },
       _sum: { amount: true },
       _count: true,
     }),
     prisma.dispute.count({
-      where: { status: { in: ['NEEDS_RESPONSE', 'UNDER_REVIEW'] } },
+      where: {
+        status: { in: ['NEEDS_RESPONSE', 'UNDER_REVIEW'] },
+        ...(hospitalId ? { transaction: { hospitalId } } : {}),
+      },
     }),
     prisma.transaction.groupBy({
       by: ['hospitalId', 'hospitalName'],

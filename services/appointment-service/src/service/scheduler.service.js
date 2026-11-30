@@ -217,14 +217,106 @@ class SchedulerService {
   async triggerNoShowCheck(appointment) {
     console.log(`[SchedulerService] Executing No-Show check for appointment ${appointment.id}`);
 
-    // Appointment is passed from the cron job if it is still CONFIRMED or PENDING 10 mins after start time
+    // Check consultation attendance from consultation-service
+    let isProviderNoShow = false;
+    const baseUrl = process.env.BASE_URL || "http://localhost:8080/api/v1/";
+    const consultUrl = `${baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`}consultations/appointment/${appointment.id}`;
+
+    try {
+      const consultRes = await axios.get(consultUrl, {
+        headers: {
+          "x-internal-secret": process.env.INTERNAL_SERVICE_SECRET || "",
+          "x-internal-sig": process.env.INTERNAL_SERVICE_SECRET || "",
+        },
+        timeout: 3000,
+      });
+      const consultData = consultRes.data?.data;
+      // If patient was waiting in the virtual lobby, but doctor never started call or connected:
+      if (consultData?.patientJoinedAt && !consultData?.startedAt && !consultData?.doctorAuthId) {
+        isProviderNoShow = true;
+      }
+    } catch (e) {
+      console.warn(`[SchedulerService] Could not check consultation attendance for ${appointment.id}:`, e.message);
+    }
+
+    if (isProviderNoShow) {
+      console.log(`[SchedulerService] Provider No-Show detected for appointment ${appointment.id}. Triggering 100% full refund.`);
+
+      const updated = await prisma.appointment.update({
+        where: { id: appointment.id },
+        data: {
+          status: "CANCELLED",
+          cancellationReason: "Provider No-Show (Doctor did not attend within 10-minute grace window)",
+          cancellationReasonCode: "PROVIDER_NO_SHOW",
+          cancelledBy: "DOCTOR",
+          cancelledAt: new Date(),
+        },
+        include: { slot: true },
+      });
+
+      const context = await this.fetchAppointmentContext(updated);
+
+      // Trigger mandatory 100% full refund via payment-insurance-service
+      const paymentUrl = process.env.PAYMENT_INSURANCE_SERVICE_URL || "http://localhost:3006";
+      try {
+        await axios.post(
+          `${paymentUrl}/api/payments/stripe/internal/process-cancellation`,
+          {
+            appointmentId: appointment.id,
+            cancelledBy: "DOCTOR",
+            cancellationReason: "Doctor absent — failed to join within 10-minute grace period",
+            reasonCodeOverride: "PROVIDER_NO_SHOW",
+            slotStartTime: appointment.slot?.startTime,
+          },
+          {
+            headers: {
+              "x-internal-secret": process.env.INTERNAL_SERVICE_SECRET || "",
+              "x-internal-sig": process.env.INTERNAL_SERVICE_SECRET || "",
+            },
+            timeout: 5000,
+          }
+        );
+        console.log(`[SchedulerService] 100% refund successfully initiated for provider no-show on ${appointment.id}`);
+      } catch (refundErr) {
+        console.error(`[SchedulerService] Provider No-Show refund failed for ${appointment.id}:`, refundErr.message);
+      }
+
+      const notifyPayload = {
+        status: "CANCELLED",
+        type: "PROVIDER_NO_SHOW",
+        doctorName: context.doctorName,
+        patientName: context.patientName,
+      };
+
+      await this.notifyAppointmentParty(
+        updated,
+        "PATIENT",
+        "Doctor Absent — 100% Full Refund Issued",
+        `Dr. ${context.doctorName} was unable to attend your scheduled consultation. A 100% full refund has been credited back to your card.`,
+        notifyPayload
+      );
+
+      await this.notifyAppointmentParty(
+        updated,
+        "DOCTOR",
+        "Consultation Cancelled (Doctor No-Show)",
+        `You did not attend the scheduled appointment for ${context.patientName} within the 10-minute grace period. A full refund was issued to the patient.`,
+        notifyPayload
+      );
+      return;
+    }
+
+    // Default: Patient No-Show or Mutual Absence (neither attended) -> 0% refund
     const updated = await prisma.appointment.update({
       where: { id: appointment.id },
-      data: { status: "NO_SHOW" },
+      data: {
+        status: "NO_SHOW",
+        cancellationReasonCode: "PATIENT_NO_SHOW",
+      },
       include: { slot: true },
     });
 
-    console.log(`[SchedulerService] Appointment ${appointment.id} automatically marked as NO_SHOW`);
+    console.log(`[SchedulerService] Appointment ${appointment.id} automatically marked as NO_SHOW (Patient absence)`);
 
     const context = await this.fetchAppointmentContext(updated);
     const notifyPayload = {

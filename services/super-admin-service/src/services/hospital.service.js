@@ -332,21 +332,21 @@ class HospitalService {
     const previous = await this.getHospitalById(id);
     const updated = await prisma.hospital.update({
       where: { id },
-      data: { state: "APPROVED" },
+      data: { state: "ACTIVE" },
     });
 
     const formatted = formatHospital(updated);
 
     publishAuditEvent({
       hospitalId: id,
-      actionPerformed: "Approve",
+      actionPerformed: "Approve & Activate",
       actionType: "WORKFLOW",
       performedByUserId: userContext.userId || "admin",
       performedByRole: userContext.role || "SUPER_ADMIN",
       previousValue: { status: previous.status },
-      newValue: { status: "APPROVED" },
-      statusChange: { from: previous.status, to: "APPROVED" },
-      remarks: remarks || "Hospital application approved",
+      newValue: { status: "ACTIVE" },
+      statusChange: { from: previous.status, to: "ACTIVE" },
+      remarks: remarks || "Hospital application approved and activated",
       path: `/hospital/${id}/approve`,
       method: "POST",
     });
@@ -686,7 +686,11 @@ class HospitalService {
     const effectiveStatus = status || state || statuses;
     const statusList = parseList(effectiveStatus);
     if (statusList.length > 0) {
-      where.state = { in: statusList.map((s) => s.toUpperCase()) };
+      const upperList = statusList.map((s) => s.toUpperCase());
+      if (upperList.includes("ACTIVE") && !upperList.includes("APPROVED")) {
+        upperList.push("APPROVED");
+      }
+      where.state = { in: upperList };
     }
 
     // 8. Branch relationship
@@ -1016,11 +1020,11 @@ class HospitalService {
     const effectiveStatus = status || state || "ACTIVE";
     if (effectiveStatus && effectiveStatus !== "ALL") {
       const statusList = parseList(effectiveStatus);
-      if (statusList.length === 1) {
-        where.state = statusList[0].toUpperCase();
-      } else if (statusList.length > 1) {
-        where.state = { in: statusList.map((s) => s.toUpperCase()) };
+      const upperList = statusList.map((s) => s.toUpperCase());
+      if (upperList.includes("ACTIVE") && !upperList.includes("APPROVED")) {
+        upperList.push("APPROVED");
       }
+      where.state = { in: upperList };
     }
 
     const effectiveEmirates = emirate || emirates;
