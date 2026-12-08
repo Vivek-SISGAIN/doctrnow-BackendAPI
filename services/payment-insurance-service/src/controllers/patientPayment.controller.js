@@ -195,6 +195,7 @@ async function listPatientTransactions(req, res) {
       netPaid,
       currency: t.currency.toUpperCase(),
       paymentFlow: t.paymentFlow || (t.stripeCheckoutSessionId ? 'CHECKOUT_URL' : 'PAYMENT_INTENT'),
+      paymentMode: (t.policySnapshot && t.policySnapshot.paymentMode) || (t.insuranceVerificationId ? 'INSURANCE' : 'CARD'),
       status: t.status === 'SUCCESS' ? 'PAID' : t.status,
       paymentMethodType: t.paymentMethodType,
       cardBrand: t.cardBrand,

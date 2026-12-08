@@ -151,6 +151,7 @@ if (process.env.NODE_ENV !== 'test') {
   require('./cron/settlementTransfer.cron');
   require('./cron/paymentReconciliation.cron');
   require('./cron/stripeStatusReconciliation.cron'); // Polls Stripe directly as webhook backup
+  require('./cron/insuranceSla.cron'); // Enforces 4-hour hospital verification SLA
 }
 
 // Error handling middleware

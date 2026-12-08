@@ -244,6 +244,16 @@ class AppointmentService {
       throw ApiError.conflict("Slot is already booked");
     }
 
+    const paymentMode = data.policySnapshot?.paymentMode;
+    if (paymentMode === "PAY_LATER") {
+      const msUntilStart = new Date(slot.startTime).getTime() - Date.now();
+      if (msUntilStart < 4.5 * 60 * 60 * 1000) {
+        throw ApiError.badRequest(
+          "Pay Later is only available for appointments scheduled at least 4 hours 30 minutes in advance."
+        );
+      }
+    }
+
     // Create appointment and update slot status in a transaction
     const appointment = await prisma.$transaction(async (tx) => {
       const newAppointment = await tx.appointment.create({
@@ -265,10 +275,12 @@ class AppointmentService {
         },
       });
 
-      // Update slot status to BOOKED
+      // Update slot status: BLOCKED for pending insurance / pay-later holds, BOOKED otherwise
+      const initialSlotStatus =
+        paymentMode === "INSURANCE" || paymentMode === "PAY_LATER" ? "BLOCKED" : "BOOKED";
       await tx.slot.update({
         where: { id: data.slotId },
-        data: { status: "BOOKED" },
+        data: { status: initialSlotStatus },
       });
 
       // Remove slot lock if exists
@@ -283,7 +295,10 @@ class AppointmentService {
     const isUnpaidCardCheckout =
       appointment.status === "PENDING" &&
       appointment.paymentStatus === "PENDING" &&
-      (data.paymentMethod === "card" || appointment.paymentMethod === "card");
+      (data.paymentMethod === "card" ||
+        appointment.paymentMethod === "card" ||
+        paymentMode === "INSURANCE" ||
+        paymentMode === "PAY_LATER");
 
     if (!isUnpaidCardCheckout) {
       this.dispatchBookingConfirmedNotifications(appointment).catch(() => {});
@@ -682,6 +697,22 @@ class AppointmentService {
     scheduleAppointmentReminders(newAppointment).catch((err) => {
       console.error("[AppointmentService] Failed to schedule BullMQ reminders for new appointment:", err.message);
     });
+
+    // If this appointment had an insurance verification, flag it for re-verification (date/slot changed)
+    if (process.env.PAYMENT_INSURANCE_SERVICE_URL) {
+      axios.post(
+        `${process.env.PAYMENT_INSURANCE_SERVICE_URL}/internal/insurance/appointment/${appointmentId}/recheck`,
+        { reason: `Appointment rescheduled to slot ${newSlotId}.`, actorRole: actorRole || "PATIENT" },
+        {
+          headers: process.env.INTERNAL_SERVICE_SECRET
+            ? { "x-internal-sig": process.env.INTERNAL_SERVICE_SECRET }
+            : {},
+          timeout: 3000,
+        }
+      ).catch((err) => {
+        console.warn("[AppointmentService] Insurance recheck hook skipped:", err.message);
+      });
+    }
 
     schedulerService.fetchAppointmentContext(newAppointment).then((context) => {
       const normalizedActorRole = String(actorRole || "").toUpperCase();
@@ -1239,10 +1270,17 @@ class AppointmentService {
         throw err;
       }
 
-      const updated = await prisma.appointment.update({
-        where: { id },
-        data: { status: "CONFIRMED", paymentStatus: "PAID" },
-        include: { slot: true },
+      const updated = await prisma.$transaction(async (tx) => {
+        const appt = await tx.appointment.update({
+          where: { id },
+          data: { status: "CONFIRMED", paymentStatus: "PAID" },
+          include: { slot: true },
+        });
+        await tx.slot.update({
+          where: { id: appointment.slotId },
+          data: { status: "BOOKED" },
+        });
+        return appt;
       });
 
       this.dispatchBookingConfirmedNotifications(updated).catch(() => {});

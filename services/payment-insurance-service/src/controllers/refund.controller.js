@@ -27,9 +27,12 @@ async function previewCancellationRefund(req, res) {
     return res.status(400).json({ success: false, message: 'appointmentId or transactionId is required.' });
   }
 
-  const where = appointmentId ? { appointmentId } : { id: transactionId };
+  const where = appointmentId
+    ? { appointmentId, status: { in: ['SUCCESS', 'PARTIALLY_REFUNDED'] } }
+    : { id: transactionId };
   const transaction = await prisma.transaction.findFirst({
     where,
+    orderBy: { createdAt: 'desc' },
     include: { refunds: true, disputes: true },
   });
 
@@ -117,7 +120,11 @@ async function handleAppointmentCancellationRefund(req, res) {
   }
 
   const transaction = await prisma.transaction.findFirst({
-    where: { appointmentId },
+    where: {
+      appointmentId,
+      status: { in: ['SUCCESS', 'PARTIALLY_REFUNDED'] },
+    },
+    orderBy: { createdAt: 'desc' },
     include: { refunds: true, disputes: true },
   });
 

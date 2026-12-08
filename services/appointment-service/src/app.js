@@ -127,6 +127,7 @@ app.use("/api/slots", slotRoutes);
 
 if (process.env.NODE_ENV !== "test") {
   require("./cron/slot-maintenance.cron");
+  require("./cron/payLaterExpiry.cron");
 }
 
 // Error handling middleware

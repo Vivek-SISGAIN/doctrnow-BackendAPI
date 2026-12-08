@@ -9,7 +9,12 @@ const {
   handleWebhook,
   handleConnectWebhook,
 } = require('../controllers/stripeConnect.controller');
-const { createCheckoutSession, createPaymentIntent } = require('../controllers/checkout.controller');
+const {
+  createCheckoutSession,
+  createPaymentIntent,
+  createInsuranceCopayCheckout,
+  createAppointmentCheckout,
+} = require('../controllers/checkout.controller');
 const {
   issueRefund,
   previewCancellationRefund,
@@ -185,6 +190,8 @@ router.get('/settlements/adjustments', express.json(), asyncHandler(listSettleme
 router.post('/settlements/:hospitalId/execute', express.json(), asyncHandler(executeSettlement));
 
 // ─── Patient Payment APIs ──────────────────────────────────────────────────
+router.post('/insurance-copay-checkout', express.json(), asyncHandler(createInsuranceCopayCheckout));
+router.post('/appointment-checkout', express.json(), asyncHandler(createAppointmentCheckout));
 router.get('/patient/transactions', express.json(), asyncHandler(listPatientTransactions));
 router.get('/patient/transactions/:id', express.json(), asyncHandler(getPatientTransactionById));
 router.get('/patient/refunds', express.json(), asyncHandler(listPatientRefunds));

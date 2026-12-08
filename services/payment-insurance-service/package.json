@@ -10,6 +10,7 @@
     "build": "rimraf dist && copyfiles -u 1 \"src/**/*\" dist",
     "test": "node scripts/verify-fhir.js",
     "test:fhir": "node scripts/verify-fhir.js",
+    "test:insurance": "node --test tests/insuranceVerification.test.js",
     "prisma:generate": "prisma generate",
     "prisma:migrate": "prisma migrate dev",
     "prisma:migrate:deploy": "prisma migrate deploy",

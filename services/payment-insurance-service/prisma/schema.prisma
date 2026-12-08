@@ -98,6 +98,35 @@ enum InvoiceStatus {
   OVERDUE
 }
 
+enum InsuranceVerificationStatus {
+  INSURANCE_DETAILS_RECEIVED
+  VERIFICATION_PENDING
+  ELIGIBLE_COVERAGE_PENDING
+  COVERED_NO_AUTH_REQUIRED
+  AUTHORIZATION_PENDING
+  APPROVED
+  NOT_ELIGIBLE
+  OUT_OF_NETWORK_NOT_COVERED
+  REJECTED
+  RECHECK_REQUIRED
+}
+
+enum InsuranceVerificationSource {
+  MANUAL_CONFIRMATION
+  PROVIDER_PORTAL
+  PROVIDER_HIS
+  ECLAIMLINK
+  TPA_API
+  PAYER_API
+}
+
+enum InsuranceCheckOutcome {
+  PENDING
+  PASSED
+  FAILED
+  NOT_APPLICABLE
+}
+
 // ─── Models ───────────────────────────────────────────────────────────────────
 
 model Transaction {
@@ -145,6 +174,9 @@ model Transaction {
   // generated invoice — prevents double-billing across invoice cycles.
   commissionInvoiceId      String?           @map("commission_invoice_id")
   commissionInvoice        CommissionInvoice? @relation(fields: [commissionInvoiceId], references: [id])
+
+  // Set when this transaction is an insurance patient-share (co-pay/deductible) payment.
+  insuranceVerificationId  String?           @map("insurance_verification_id")
 
   createdAt                DateTime          @default(now()) @map("created_at")
   updatedAt                DateTime          @updatedAt      @map("updated_at")
@@ -305,4 +337,95 @@ model SettlementAdjustment {
 
   @@index([hospitalId])
   @@map("settlement_adjustments")
+}
+
+model InsuranceVerification {
+  id                       String                      @id @default(uuid())
+  appointmentId            String                      @unique @map("appointment_id")
+  patientId                String                      @map("patient_id")
+  patientName              String?                     @map("patient_name")
+  emiratesId               String?                     @map("emirates_id")
+  alternateIdReason        String?                     @map("alternate_id_reason")
+
+  hospitalId               String                      @map("hospital_id")
+  hospitalName             String?                     @map("hospital_name")
+  doctorId                 String                      @map("doctor_id")
+  doctorName               String?                     @map("doctor_name")
+  doctorSpecialty          String?                     @map("doctor_specialty")
+  slotId                   String                      @map("slot_id")
+  consultationType         String                      @map("consultation_type")
+  requestedStartTime       DateTime?                   @map("requested_start_time")
+
+  // Insurance & payer metadata (Section 7 minimum fields)
+  insurerName              String                      @map("insurer_name")
+  eclaimLinkPayerId        String?                     @map("eclaimlink_payer_id")
+  tpaName                  String?                     @map("tpa_name")
+  networkPlanName          String?                     @map("network_plan_name")
+  memberCardId             String                      @map("member_card_id")
+  policyExpiryDate         DateTime?                   @map("policy_expiry_date")
+  cardFrontImageUrl        String?                     @map("card_front_image_url")
+  cardBackImageUrl         String?                     @map("card_back_image_url")
+
+  // Consent (Section 11)
+  patientConsentGiven      Boolean                     @default(false) @map("patient_consent_given")
+  patientConsentAt         DateTime?                   @map("patient_consent_at")
+
+  // Verification state machine (Sections 7-9)
+  status                   InsuranceVerificationStatus @default(INSURANCE_DETAILS_RECEIVED)
+  verificationSource       InsuranceVerificationSource @default(MANUAL_CONFIRMATION) @map("verification_source")
+  eligibilityResult        InsuranceCheckOutcome       @default(PENDING) @map("eligibility_result")
+  networkResult            InsuranceCheckOutcome       @default(PENDING) @map("network_result")
+  telehealthCoverageResult InsuranceCheckOutcome       @default(PENDING) @map("telehealth_coverage_result")
+
+  preAuthRequired          Boolean                     @default(false) @map("pre_auth_required")
+  preAuthStatus            String?                     @map("pre_auth_status")
+  authorizationRefId       String?                     @map("authorization_ref_id")
+  authorizationValidUntil  DateTime?                   @map("authorization_valid_until")
+
+  // Provider-confirmed financial responsibility
+  patientShareAmount       Decimal?                    @db.Decimal(10, 2) @map("patient_share_amount")
+  coveredAmount            Decimal?                    @db.Decimal(10, 2) @map("covered_amount")
+  currency                 String                      @default("aed")
+
+  providerRemarks          String?                     @map("provider_remarks")
+  denialReason             String?                     @map("denial_reason")
+  nextAction               String?                     @map("next_action")
+
+  verifiedBy               String?                     @map("verified_by")
+  verifiedAt               DateTime?                   @map("verified_at")
+  recheckAfter             DateTime?                   @map("recheck_after")
+  slaDueAt                 DateTime?                   @map("sla_due_at")
+
+  // Future API integration correlation (Phase 1.5 / Phase 2)
+  externalReferenceId      String?                     @map("external_reference_id")
+  rawExternalPayload       Json?                       @map("raw_external_payload")
+
+  createdAt                DateTime                    @default(now()) @map("created_at")
+  updatedAt                DateTime                    @updatedAt      @map("updated_at")
+
+  auditLogs                InsuranceVerificationAuditLog[]
+
+  @@index([hospitalId, status])
+  @@index([patientId])
+  @@index([status])
+  @@index([slaDueAt])
+  @@map("insurance_verifications")
+}
+
+model InsuranceVerificationAuditLog {
+  id                 String                       @id @default(uuid())
+  verificationId     String                       @map("verification_id")
+  verification       InsuranceVerification        @relation(fields: [verificationId], references: [id], onDelete: Cascade)
+  previousStatus     InsuranceVerificationStatus? @map("previous_status")
+  newStatus          InsuranceVerificationStatus  @map("new_status")
+  verificationSource InsuranceVerificationSource  @map("verification_source")
+  changedBy          String                       @map("changed_by")
+  changedByRole      String?                      @map("changed_by_role")
+  reason             String?
+  snapshot           Json?
+  createdAt          DateTime                     @default(now()) @map("created_at")
+
+  @@index([verificationId])
+  @@index([createdAt])
+  @@map("insurance_verification_audit_logs")
 }

@@ -4,6 +4,7 @@ const express = require('express');
 const { internalAuth } = require('../middleware/internalAuth');
 const { reconcileStuckCheckouts, reconcileStuckRefunds } = require('../jobs/reconcileStuckCheckouts');
 const { generateDueCommissionInvoices } = require('../jobs/generateCommissionInvoices');
+const insuranceVerificationService = require('../services/insuranceVerification.service');
 
 const router = express.Router();
 
@@ -42,6 +43,23 @@ router.post('/reconcile-stuck-refunds', async (req, res, next) => {
 router.post('/generate-commission-invoices', async (req, res, next) => {
   try {
     const result = await generateDueCommissionInvoices();
+    res.status(200).json({ success: true, data: result });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * POST /internal/insurance/appointment/:appointmentId/recheck
+ * Called by appointment-service when an appointment slot/provider/date changes.
+ */
+router.post('/insurance/appointment/:appointmentId/recheck', async (req, res, next) => {
+  try {
+    const result = await insuranceVerificationService.requestRecheckByAppointmentId(
+      req.params.appointmentId,
+      req.body?.reason || 'Appointment rescheduled or updated.',
+      { userId: req.body?.actorId || 'APPOINTMENT_SERVICE', role: req.body?.actorRole || 'SYSTEM' }
+    );
     res.status(200).json({ success: true, data: result });
   } catch (err) {
     next(err);

@@ -3,6 +3,7 @@
 const axios = require('axios');
 const stripe = require('../config/stripeClient');
 const prisma = require('../config/prismaClient');
+const { resolvePatientProfileId } = require('../services/insuranceVerification.service');
 
 const SUPER_ADMIN_URL = process.env.SUPER_ADMIN_SERVICE_URL;
 const PROFILE_URL = process.env.PROFILE_SERVICE_URL;
@@ -134,6 +135,7 @@ async function createCheckoutSession(req, res) {
 
   // Extract immutable Bucket 2 policy snapshot for this booking
   const policySnapshot = {
+    paymentMode: 'CARD',
     policyVersion: hospital.refundPolicyVersion || '1.0.0-DEFAULT',
     freeCancellationHours: hospital.cancellationCutoffHours != null ? Number(hospital.cancellationCutoffHours) : 4,
     lateCancellationFeePercent: hospital.lateCancellationFeePercent != null ? Number(hospital.lateCancellationFeePercent) : 50,
@@ -208,6 +210,12 @@ async function createCheckoutSession(req, res) {
     || null;
   const doctorSpecialty = doctor?.primarySpecialization || doctor?.specialization || doctor?.specialty || null;
   const hospitalName = hospital?.officialName || hospital?.name || null;
+
+  // Supersede any earlier abandoned PENDING checkout transactions for this appointment
+  await prisma.transaction.updateMany({
+    where: { appointmentId: appointment.id, status: 'PENDING' },
+    data: { status: 'FAILED' },
+  });
 
   await prisma.transaction.create({
     data: {
@@ -350,6 +358,7 @@ async function createPaymentIntent(req, res) {
 
   // Extract immutable Bucket 2 policy snapshot for this booking
   const policySnapshot = {
+    paymentMode: 'CARD',
     policyVersion: hospital.refundPolicyVersion || '1.0.0-DEFAULT',
     freeCancellationHours: hospital.cancellationCutoffHours != null ? Number(hospital.cancellationCutoffHours) : 4,
     lateCancellationFeePercent: hospital.lateCancellationFeePercent != null ? Number(hospital.lateCancellationFeePercent) : 50,
@@ -412,6 +421,12 @@ async function createPaymentIntent(req, res) {
   }
 
   // 7. Ledger row with snapshot context and paymentFlow: 'PAYMENT_INTENT'
+  // Supersede any earlier abandoned PENDING checkout transactions for this appointment
+  await prisma.transaction.updateMany({
+    where: { appointmentId: appointment.id, status: 'PENDING' },
+    data: { status: 'FAILED' },
+  });
+
   await prisma.transaction.create({
     data: {
       appointmentId: appointment.id,
@@ -450,4 +465,341 @@ async function createPaymentIntent(req, res) {
   });
 }
 
-module.exports = { createCheckoutSession, createPaymentIntent };
+/**
+ * POST /api/payments/stripe/insurance-copay-checkout
+ * Patient pays the hospital-confirmed patient share (copay/deductible) after
+ * insurance verification reaches COVERED_NO_AUTH_REQUIRED or APPROVED.
+ */
+async function createInsuranceCopayCheckout(req, res) {
+  const patientId = req.headers['x-user-id'];
+  const userRole = req.headers['x-user-role'];
+  if (!patientId || userRole !== 'PATIENT') {
+    return res.status(403).json({ success: false, message: 'Only an authenticated patient can start a co-pay checkout.' });
+  }
+
+  const { verificationId } = req.body;
+  if (!verificationId) {
+    return res.status(400).json({ success: false, message: 'verificationId is required.' });
+  }
+
+  const verification = await prisma.insuranceVerification.findUnique({ where: { id: verificationId } });
+  if (!verification) {
+    return res.status(404).json({ success: false, message: 'Insurance verification not found.' });
+  }
+  const resolvedPatientId = await resolvePatientProfileId({
+    userId: patientId,
+    userRole,
+    authorization: req.headers.authorization || '',
+  });
+  if (verification.patientId !== resolvedPatientId && verification.patientId !== patientId) {
+    return res.status(403).json({ success: false, message: 'Forbidden: verification belongs to another patient.' });
+  }
+  if (!['COVERED_NO_AUTH_REQUIRED', 'APPROVED'].includes(verification.status)) {
+    return res.status(422).json({
+      success: false,
+      message: `Insurance verification is currently "${verification.status}" and is not ready for co-pay payment.`,
+    });
+  }
+
+  const patientShare = Number(verification.patientShareAmount || 0);
+  if (patientShare <= 0) {
+    return res.status(400).json({
+      success: false,
+      message: 'No patient share payment is required (patientShareAmount is 0 AED).',
+    });
+  }
+
+  let hospital;
+  try {
+    const r = await axios.get(`${SUPER_ADMIN_URL}/api/super-admins/hospital/${verification.hospitalId}`, {
+      headers: internalHeaders(),
+    });
+    hospital = r.data?.data || r.data;
+  } catch (err) {
+    return res.status(502).json({ success: false, message: 'Could not fetch hospital details.' });
+  }
+  if (!hospital?.stripeChargesEnabled || !hospital?.stripeAccountId) {
+    return res.status(422).json({ success: false, message: 'This hospital is not yet able to accept payments.' });
+  }
+
+  let commissionPercent = 0;
+  try {
+    const r = await axios.get(`${SUPER_ADMIN_URL}/internal/hospital/${verification.hospitalId}/commission-rate`, {
+      headers: internalHeaders(),
+    });
+    commissionPercent = Number(r.data?.data?.platformCommission || 0);
+  } catch (err) {
+    return res.status(502).json({ success: false, message: 'Could not fetch commission terms.' });
+  }
+
+  const grossAmountMinor = Math.round(patientShare * 100);
+  const commissionAmountMinor = Math.round(grossAmountMinor * (commissionPercent / 100));
+
+  const session = await stripe.checkout.sessions.create(
+    {
+      mode: 'payment',
+      payment_method_types: ['card'],
+      line_items: [{
+        price_data: {
+          currency: 'aed',
+          unit_amount: grossAmountMinor,
+          product_data: { name: `Insurance Co-Pay — ${verification.consultationType}` },
+        },
+        quantity: 1,
+      }],
+      payment_intent_data: {
+        application_fee_amount: commissionAmountMinor,
+        metadata: {
+          appointmentId: verification.appointmentId,
+          patientId: verification.patientId,
+          hospitalId: verification.hospitalId,
+          doctorId: verification.doctorId,
+          slotId: verification.slotId,
+          insuranceVerificationId: verification.id,
+        },
+      },
+      metadata: {
+        appointmentId: verification.appointmentId,
+        patientId: verification.patientId,
+        hospitalId: verification.hospitalId,
+        doctorId: verification.doctorId,
+        slotId: verification.slotId,
+        insuranceVerificationId: verification.id,
+      },
+      success_url: `${process.env.PATIENT_APP_CHECKOUT_SUCCESS_URL}&appointmentId=${verification.appointmentId}`,
+      cancel_url: process.env.PATIENT_APP_CHECKOUT_CANCEL_URL,
+      expires_at: Math.floor(Date.now() / 1000) + 35 * 60,
+    },
+    { stripeAccount: hospital.stripeAccountId }
+  );
+
+  // Supersede any earlier abandoned PENDING checkout transactions for this appointment
+  await prisma.transaction.updateMany({
+    where: { appointmentId: verification.appointmentId, status: 'PENDING' },
+    data: { status: 'FAILED' },
+  });
+
+  await prisma.transaction.create({
+    data: {
+      appointmentId: verification.appointmentId,
+      patientId: verification.patientId,
+      patientName: verification.patientName,
+      hospitalId: verification.hospitalId,
+      hospitalName: verification.hospitalName,
+      doctorId: verification.doctorId,
+      doctorName: verification.doctorName,
+      doctorSpecialty: verification.doctorSpecialty,
+      consultationType: verification.consultationType,
+      grossAmount: patientShare,
+      commissionAmount: commissionAmountMinor / 100,
+      currency: 'aed',
+      status: 'PENDING',
+      stripeCheckoutSessionId: session.id,
+      stripePaymentIntentId: typeof session.payment_intent === 'string' ? session.payment_intent : session.payment_intent?.id,
+      stripeConnectedAccountId: hospital.stripeAccountId,
+      paymentFlow: 'CHECKOUT_URL',
+      insuranceVerificationId: verification.id,
+      policySnapshot: {
+        paymentMode: 'INSURANCE',
+        insuranceVerificationId: verification.id,
+        authorizationRefId: verification.authorizationRefId,
+        coveredAmount: verification.coveredAmount != null ? Number(verification.coveredAmount) : null,
+        patientShareAmount: patientShare,
+      },
+    },
+  });
+
+  return res.status(201).json({
+    success: true,
+    data: {
+      checkoutUrl: session.url,
+      appointmentId: verification.appointmentId,
+      verificationId: verification.id,
+      patientShareAmount: patientShare,
+      paymentFlow: 'CHECKOUT_URL',
+    },
+  });
+}
+
+/**
+ * POST /api/payments/stripe/appointment-checkout
+ * Creates a Stripe Checkout session for an existing PENDING appointment (e.g., Pay Later flow).
+ * Once paid, Stripe's webhook confirms the appointment and marks the BLOCKED slot as BOOKED.
+ */
+async function createAppointmentCheckout(req, res) {
+  const patientId = req.headers['x-user-id'];
+  const userRole = req.headers['x-user-role'];
+  if (!patientId || userRole !== 'PATIENT') {
+    return res.status(403).json({ success: false, message: 'Only an authenticated patient can start checkout.' });
+  }
+
+  const { appointmentId } = req.body;
+  if (!appointmentId) {
+    return res.status(400).json({ success: false, message: 'appointmentId is required.' });
+  }
+
+  let appointment;
+  try {
+    const r = await axios.get(`${APPOINTMENT_URL}/api/appointments/${appointmentId}`, { timeout: 5000 });
+    appointment = r.data?.data || r.data;
+  } catch (err) {
+    if (err?.response?.status === 404) {
+      return res.status(404).json({ success: false, message: 'Appointment not found.' });
+    }
+    return res.status(502).json({ success: false, message: 'Could not fetch appointment details.' });
+  }
+
+  const resolvedPatientId = await resolvePatientProfileId({
+    userId: patientId,
+    userRole,
+    authorization: req.headers.authorization || '',
+  });
+  if (appointment.patientId !== resolvedPatientId && appointment.patientId !== patientId) {
+    return res.status(403).json({ success: false, message: 'Forbidden: appointment belongs to another patient.' });
+  }
+  if (appointment.status === 'CANCELLED') {
+    return res.status(409).json({ success: false, message: 'This appointment has been cancelled.' });
+  }
+  if (appointment.paymentStatus === 'PAID') {
+    return res.status(400).json({ success: false, message: 'This appointment is already paid.' });
+  }
+
+  const feeField = FEE_FIELD_BY_TYPE[appointment.consultationType];
+  if (!feeField) {
+    return res.status(422).json({
+      success: false,
+      message: `Payment for consultationType "${appointment.consultationType}" is not supported.`,
+    });
+  }
+
+  let doctor;
+  try {
+    const r = await axios.get(`${PROFILE_URL}/api/doctors/${appointment.doctorId}`, { timeout: 5000 });
+    doctor = r.data?.data || r.data;
+  } catch (err) {
+    return res.status(502).json({ success: false, message: 'Could not fetch doctor details.' });
+  }
+  const fee = doctor?.[feeField];
+  if (fee == null) {
+    return res.status(422).json({ success: false, message: `Doctor has no ${feeField} configured.` });
+  }
+
+  let hospital;
+  try {
+    const r = await axios.get(`${SUPER_ADMIN_URL}/api/super-admins/hospital/${appointment.hospitalId}`, {
+      headers: internalHeaders(),
+      timeout: 5000,
+    });
+    hospital = r.data?.data || r.data;
+  } catch (err) {
+    return res.status(502).json({ success: false, message: 'Could not fetch hospital details.' });
+  }
+  if (!hospital?.stripeChargesEnabled || !hospital?.stripeAccountId) {
+    return res.status(422).json({ success: false, message: 'This hospital is not yet able to accept payments.' });
+  }
+
+  let commissionPercent = 0;
+  try {
+    const r = await axios.get(`${SUPER_ADMIN_URL}/internal/hospital/${appointment.hospitalId}/commission-rate`, {
+      headers: internalHeaders(),
+      timeout: 5000,
+    });
+    commissionPercent = Number(r.data?.data?.platformCommission || 0);
+  } catch (err) {
+    return res.status(502).json({ success: false, message: 'Could not fetch commission terms.' });
+  }
+
+  const grossAmountMinor = Math.round(Number(fee) * 100);
+  const commissionAmountMinor = Math.round(grossAmountMinor * (commissionPercent / 100));
+  const paymentMode = appointment.policySnapshot?.paymentMode || 'PAY_LATER';
+
+  const session = await stripe.checkout.sessions.create(
+    {
+      mode: 'payment',
+      payment_method_types: ['card'],
+      line_items: [{
+        price_data: {
+          currency: 'aed',
+          unit_amount: grossAmountMinor,
+          product_data: { name: `Consultation — ${appointment.consultationType}` },
+        },
+        quantity: 1,
+      }],
+      payment_intent_data: {
+        application_fee_amount: commissionAmountMinor,
+        metadata: {
+          appointmentId: appointment.id,
+          patientId: appointment.patientId,
+          hospitalId: appointment.hospitalId,
+          doctorId: appointment.doctorId,
+          slotId: appointment.slotId,
+          paymentMode,
+        },
+      },
+      metadata: {
+        appointmentId: appointment.id,
+        patientId: appointment.patientId,
+        hospitalId: appointment.hospitalId,
+        doctorId: appointment.doctorId,
+        slotId: appointment.slotId,
+        paymentMode,
+      },
+      success_url: `${process.env.PATIENT_APP_CHECKOUT_SUCCESS_URL}&appointmentId=${appointment.id}`,
+      cancel_url: process.env.PATIENT_APP_CHECKOUT_CANCEL_URL,
+      expires_at: Math.floor(Date.now() / 1000) + 35 * 60,
+    },
+    { stripeAccount: hospital.stripeAccountId }
+  );
+
+  await prisma.transaction.updateMany({
+    where: { appointmentId: appointment.id, status: 'PENDING' },
+    data: { status: 'FAILED' },
+  });
+
+  const doctorName = doctor?.fullName
+    || [doctor?.user?.firstName, doctor?.user?.lastName].filter(Boolean).join(' ')
+    || doctor?.name
+    || null;
+
+  await prisma.transaction.create({
+    data: {
+      appointmentId: appointment.id,
+      patientId: appointment.patientId,
+      hospitalId: appointment.hospitalId,
+      hospitalName: hospital?.officialName || hospital?.name || null,
+      doctorId: appointment.doctorId,
+      doctorName,
+      doctorSpecialty: doctor?.primarySpecialization || doctor?.specialization || null,
+      consultationType: appointment.consultationType,
+      grossAmount: fee,
+      commissionAmount: commissionAmountMinor / 100,
+      currency: 'aed',
+      status: 'PENDING',
+      stripeCheckoutSessionId: session.id,
+      stripePaymentIntentId: typeof session.payment_intent === 'string' ? session.payment_intent : session.payment_intent?.id,
+      stripeConnectedAccountId: hospital.stripeAccountId,
+      paymentFlow: 'CHECKOUT_URL',
+      policySnapshot: {
+        ...(appointment.policySnapshot && typeof appointment.policySnapshot === 'object' ? appointment.policySnapshot : {}),
+        paymentMode,
+      },
+    },
+  });
+
+  return res.status(201).json({
+    success: true,
+    data: {
+      checkoutUrl: session.url,
+      appointmentId: appointment.id,
+      paymentMode,
+      paymentFlow: 'CHECKOUT_URL',
+    },
+  });
+}
+
+module.exports = {
+  createCheckoutSession,
+  createPaymentIntent,
+  createInsuranceCopayCheckout,
+  createAppointmentCheckout,
+};
