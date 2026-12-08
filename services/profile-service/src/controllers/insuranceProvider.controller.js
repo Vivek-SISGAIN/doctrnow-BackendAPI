@@ -3,15 +3,15 @@ const ApiError = require('../utils/ApiError');
 const asyncHandler = require('../utils/asyncHandler');
 
 const getAllInsuranceProviders = asyncHandler(async (req, res) => {
-  const providers = await insuranceProviderService.findAll(req.query);
-
-  if (!providers || providers.length === 0) {
-    throw ApiError.notFound('Insurance Providers not found');
-  }
+  const hospitalId = req.query.hospitalId || req.headers['x-tenant-id'] || undefined;
+  const providers = await insuranceProviderService.findAll({
+    ...req.query,
+    ...(hospitalId ? { hospitalId } : {})
+  });
 
   res.status(200).json({
     success: true,
-    data: providers
+    data: providers || []
   });
 });
 
@@ -22,6 +22,10 @@ const getInsuranceProviderById = asyncHandler(async (req, res) => {
 
   if (!provider) {
     throw ApiError.notFound('Insurance Provider not found');
+  }
+  const tenantHospitalId = req.headers['x-tenant-id'];
+  if (req.headers['x-user-role'] === 'HOSPITAL_ADMIN' && provider.hospitalId && tenantHospitalId && provider.hospitalId !== tenantHospitalId) {
+    throw ApiError.forbidden('You can only delete insurance providers belonging to your hospital');
   }
 
   res.status(200).json({
@@ -49,7 +53,10 @@ const createInsuranceProvider = asyncHandler(async (req, res) => {
     note
   } = req.body;
 
+  const hospitalId = req.body.hospitalId || req.headers['x-tenant-id'] || null;
+
   const provider = await insuranceProviderService.create({
+    hospitalId,
     providerName,
     providerType,
 
@@ -83,9 +90,14 @@ const updateInsuranceProvider = asyncHandler(async (req, res) => {
   if (!provider) {
     throw ApiError.notFound('Insurance Provider not found');
   }
+  const tenantHospitalId = req.headers['x-tenant-id'];
+  if (req.headers['x-user-role'] === 'HOSPITAL_ADMIN' && provider.hospitalId && tenantHospitalId && provider.hospitalId !== tenantHospitalId) {
+    throw ApiError.forbidden('You can only update insurance providers belonging to your hospital');
+  }
 
   // Check for conflicts if updating unique fields
   const conflict = await insuranceProviderService.findConflictingProvider(id, {
+    hospitalId: provider.hospitalId,
     providerName,
     contactEmail,
     contactPhone
@@ -103,7 +115,7 @@ const updateInsuranceProvider = asyncHandler(async (req, res) => {
     }
   }
 
-  const updatedProvider = await insuranceProviderService.update(id, req.body);
+  const updatedProvider = await insuranceProviderService.update(id, req.body, provider.hospitalId);
 
   res.status(200).json({
     success: true,
@@ -119,6 +131,10 @@ const deleteInsuranceProvider = asyncHandler(async (req, res) => {
 
   if (!provider) {
     throw ApiError.notFound('Insurance Provider not found');
+  }
+  const tenantHospitalId = req.headers['x-tenant-id'];
+  if (req.headers['x-user-role'] === 'HOSPITAL_ADMIN' && provider.hospitalId && tenantHospitalId && provider.hospitalId !== tenantHospitalId) {
+    throw ApiError.forbidden('You can only delete insurance providers belonging to your hospital');
   }
 
   await insuranceProviderService.delete(id);

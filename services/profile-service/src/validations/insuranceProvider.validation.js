@@ -14,6 +14,8 @@ const SupportedService = [
 ];
 
 const createInsuranceProviderSchema = Joi.object({
+  hospitalId: Joi.string().optional().allow(null, ''),
+
   providerName: Joi.string().trim().min(2).max(100).required(),
 
   providerType: Joi.string()
@@ -22,9 +24,9 @@ const createInsuranceProviderSchema = Joi.object({
 
   contactEmail: Joi.string().email().lowercase().required(),
 
-  contactPhone: Joi.string().trim().min(8).max(20).required(),
+  contactPhone: Joi.string().trim().min(6).max(20).optional().allow(null, ''),
 
-  website: Joi.string().uri().optional().allow(null, ''),
+  website: Joi.string().trim().max(255).optional().allow(null, ''),
 
   networkType: Joi.string()
     .valid(...NetworkType)
@@ -36,14 +38,16 @@ const createInsuranceProviderSchema = Joi.object({
 
   avgProcessingDays: Joi.number().integer().min(0).max(365).optional().allow(null),
 
-  address: Joi.string().trim().min(5).max(255).required(),
+  address: Joi.string().trim().max(255).optional().allow(null, ''),
 
   supportedServices: Joi.array()
     .items(Joi.string().valid(...SupportedService))
-    .min(1)
-    .required(),
+    .optional()
+    .default(['CONSULTATION']),
 
-  note: Joi.string().max(500).optional().allow(null, '')
+  note: Joi.string().max(500).optional().allow(null, ''),
+
+  isActive: Joi.boolean().optional()
 });
 
 const updateInsuranceProviderSchema = createInsuranceProviderSchema

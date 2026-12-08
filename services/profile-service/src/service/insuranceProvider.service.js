@@ -5,14 +5,18 @@ class InsuranceProviderService {
    * Find provider by unique-ish fields
    * (email / phone / providerName)
    */
-  findByUniqueFields({ providerName, contactEmail, contactPhone }) {
+  findByUniqueFields({ hospitalId, providerName, contactEmail, contactPhone }) {
+    const orClauses = [
+      providerName && { providerName },
+      contactEmail && { contactEmail },
+      contactPhone && { contactPhone }
+    ].filter(Boolean);
+    if (orClauses.length === 0) return null;
+
     return prisma.insuranceProvider.findFirst({
       where: {
-        OR: [
-          providerName && { providerName },
-          contactEmail && { contactEmail },
-          contactPhone && { contactPhone }
-        ].filter(Boolean)
+        ...(hospitalId ? { hospitalId } : {}),
+        OR: orClauses
       }
     });
   }
@@ -21,8 +25,9 @@ class InsuranceProviderService {
    * Create Insurance Provider
    */
   async create(data) {
-    // 1️⃣ Check for duplicates
+    // 1️⃣ Check for duplicates within the same hospital
     const existingProvider = await this.findByUniqueFields({
+      hospitalId: data.hospitalId || null,
       providerName: data.providerName,
       contactEmail: data.contactEmail,
       contactPhone: data.contactPhone
@@ -35,21 +40,25 @@ class InsuranceProviderService {
     // 2️⃣ Create provider
     return prisma.insuranceProvider.create({
       data: {
+        hospitalId: data.hospitalId || null,
         providerName: data.providerName,
         providerType: data.providerType,
 
         contactEmail: data.contactEmail,
-        contactPhone: data.contactPhone,
+        contactPhone: data.contactPhone || null,
         website: data.website || null,
 
         networkType: data.networkType,
         claimSubmissionMethod: data.claimSubmissionMethod,
 
         avgProcessingDays: data.avgProcessingDays || null,
-        address: data.address,
+        address: data.address || null,
 
-        supportedServices: data.supportedServices || [],
-        note: data.note || null
+        supportedServices: (data.supportedServices && data.supportedServices.length > 0)
+          ? data.supportedServices
+          : ['CONSULTATION'],
+        note: data.note || null,
+        isActive: data.isActive !== undefined ? Boolean(data.isActive) : true
       }
     });
   }
@@ -57,8 +66,16 @@ class InsuranceProviderService {
   /**
    * Build where clause for filtering & search
    */
-  buildWhereClause({ search, providerType, networkType, supportedService }) {
+  buildWhereClause({ hospitalId, search, providerType, networkType, supportedService, isActive }) {
     const where = {};
+
+    if (hospitalId) {
+      where.hospitalId = hospitalId;
+    }
+
+    if (isActive !== undefined && isActive !== '') {
+      where.isActive = isActive === true || isActive === 'true';
+    }
 
     if (search) {
       where.OR = [
@@ -104,8 +121,13 @@ class InsuranceProviderService {
   /**
    * Check conflicts while updating
    */
-  findConflictingProvider(id, { providerName, contactEmail, contactPhone }) {
-    if (!providerName && !contactEmail && !contactPhone) {
+  findConflictingProvider(id, { hospitalId, providerName, contactEmail, contactPhone }) {
+    const orClauses = [
+      providerName && { providerName },
+      contactEmail && { contactEmail },
+      contactPhone && { contactPhone }
+    ].filter(Boolean);
+    if (orClauses.length === 0) {
       return null;
     }
 
@@ -113,13 +135,8 @@ class InsuranceProviderService {
       where: {
         AND: [
           { id: { not: id } },
-          {
-            OR: [
-              providerName && { providerName },
-              contactEmail && { contactEmail },
-              contactPhone && { contactPhone }
-            ].filter(Boolean)
-          }
+          ...(hospitalId ? [{ hospitalId }] : []),
+          { OR: orClauses }
         ]
       }
     });
@@ -128,8 +145,9 @@ class InsuranceProviderService {
   /**
    * Update provider
    */
-  async update(id, data) {
+  async update(id, data, hospitalId = null) {
     const conflict = await this.findConflictingProvider(id, {
+      hospitalId,
       providerName: data.providerName,
       contactEmail: data.contactEmail,
       contactPhone: data.contactPhone

@@ -235,6 +235,11 @@ async function initiateVerification(payload, authContext = {}) {
     err.statusCode = 400;
     throw err;
   }
+  if (emiratesId && !/^784-?\d{4}-?\d{7}-?\d$/.test(String(emiratesId).trim())) {
+    const err = new Error('emiratesId must be a valid 15-digit UAE Emirates ID starting with 784 (784-YYYY-NNNNNNN-C).');
+    err.statusCode = 400;
+    throw err;
+  }
 
   // Resolve optional context snapshots
   let patientName = null;
@@ -622,8 +627,29 @@ async function listForHospital(hospitalId, { status, page = 1, limit = 20 } = {}
     prisma.insuranceVerification.count({ where }),
   ]);
 
+  const appointmentIds = items.map((i) => i.appointmentId).filter(Boolean);
+  const txMap = new Map();
+  if (appointmentIds.length > 0) {
+    const txns = await prisma.transaction.findMany({
+      where: {
+        appointmentId: { in: appointmentIds },
+        status: { not: 'FAILED' },
+      },
+      orderBy: { createdAt: 'desc' },
+      select: { appointmentId: true, status: true },
+    });
+    for (const t of txns) {
+      if (!txMap.has(t.appointmentId)) {
+        txMap.set(t.appointmentId, t.status === 'SUCCESS' ? 'PAID' : t.status);
+      }
+    }
+  }
+
   return {
-    items,
+    items: items.map((item) => ({
+      ...item,
+      copayPaymentStatus: txMap.get(item.appointmentId) || null,
+    })),
     pagination: { page: Number(page), limit: Number(limit), total },
   };
 }
@@ -668,8 +694,29 @@ async function listForAdmin({ hospitalId, status, page = 1, limit = 50 } = {}) {
     prisma.insuranceVerification.count({ where }),
   ]);
 
+  const appointmentIds = items.map((i) => i.appointmentId).filter(Boolean);
+  const txMap = new Map();
+  if (appointmentIds.length > 0) {
+    const txns = await prisma.transaction.findMany({
+      where: {
+        appointmentId: { in: appointmentIds },
+        status: { not: 'FAILED' },
+      },
+      orderBy: { createdAt: 'desc' },
+      select: { appointmentId: true, status: true },
+    });
+    for (const t of txns) {
+      if (!txMap.has(t.appointmentId)) {
+        txMap.set(t.appointmentId, t.status === 'SUCCESS' ? 'PAID' : t.status);
+      }
+    }
+  }
+
   return {
-    items,
+    items: items.map((item) => ({
+      ...item,
+      copayPaymentStatus: txMap.get(item.appointmentId) || null,
+    })),
     pagination: { page: Number(page), limit: Number(limit), total },
   };
 }
