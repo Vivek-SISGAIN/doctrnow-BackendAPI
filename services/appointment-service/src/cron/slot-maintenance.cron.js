@@ -20,102 +20,76 @@ const utc = require("dayjs/plugin/utc");
 const timezone = require("dayjs/plugin/timezone");
 const axios = require("axios");
 const slotService = require("../service/slot.service");
-const prisma = require("../prisma/prisma");
 
 dayjs.extend(utc);
 dayjs.extend(timezone);
 
 const UAE_TZ = "Asia/Dubai";
+const PAGE_LIMIT = 100;
 
-const DAY_NAME_MAP = {
-  0: "SUNDAY",
-  1: "MONDAY",
-  2: "TUESDAY",
-  3: "WEDNESDAY",
-  4: "THURSDAY",
-  5: "FRIDAY",
-  6: "SATURDAY",
-};
-
-// ─────────────────────────────────────────────────────────────────────────────
-// SLOT GENERATION (mirrors DoctorService.generateSlotsInRange)
-// Kept here so the cron has no dependency on hospital-admin-service.
-// ─────────────────────────────────────────────────────────────────────────────
-
-function extractTimeBlocks(dayConfig) {
-  if (Array.isArray(dayConfig.slots)) {
-    if (dayConfig.enabled === false) return [];
-    return dayConfig.slots.map((s) => ({
-      startTime: s.startTime,
-      endTime: s.endTime,
-      consultationDuration: parseInt(String(s.consultationDuration), 10) || 30,
-    }));
+function getDoctorListBaseUrls() {
+  const urls = [];
+  if (process.env.PROFILE_SERVICE_URL) {
+    const profileBase = process.env.PROFILE_SERVICE_URL.replace(/\/+$/, "");
+    urls.push(`${profileBase}/api/doctors`);
   }
-  if (dayConfig.from && dayConfig.to) {
-    return [
-      {
-        startTime: dayConfig.from,
-        endTime: dayConfig.to,
-        consultationDuration: 30,
-      },
-    ];
+  if (process.env.BASE_URL) {
+    const gatewayBase = process.env.BASE_URL.replace(/\/+$/, "");
+    urls.push(`${gatewayBase}/profiles/doctors`);
   }
-  return [];
+  return urls;
 }
 
-async function generateSlotsInRange(doctorId, schedule, fromDate, toDate) {
-  const slots = [];
-  const totalDays = dayjs(toDate).diff(dayjs(fromDate), "day");
+async function fetchAllActiveDoctors() {
+  const baseUrls = getDoctorListBaseUrls();
+  if (baseUrls.length === 0) {
+    throw new Error("Neither PROFILE_SERVICE_URL nor BASE_URL is configured");
+  }
 
-  for (let i = 0; i < totalDays; i++) {
-    const currentDay = dayjs(fromDate).tz(UAE_TZ).add(i, "day");
-    const dayName = DAY_NAME_MAP[currentDay.day()];
-    const dayConfig = schedule[dayName];
+  const headers = {
+    ...(process.env.INTERNAL_SERVICE_SECRET
+      ? {
+          "x-internal-service-key": process.env.INTERNAL_SERVICE_SECRET,
+          "x-internal-secret": process.env.INTERNAL_SERVICE_SECRET,
+          "x-internal-sig": process.env.INTERNAL_SERVICE_SECRET,
+        }
+      : {}),
+  };
 
-    if (!dayConfig) continue;
+  let lastError = null;
 
-    const timeBlocks = extractTimeBlocks(dayConfig);
+  for (const baseUrl of baseUrls) {
+    try {
+      const allDoctors = [];
+      let page = 1;
+      let totalPages = 1;
 
-    for (const block of timeBlocks) {
-      const [startHour, startMin] = block.startTime.split(":").map(Number);
-      const [endHour, endMin] = block.endTime.split(":").map(Number);
-      const duration = block.consultationDuration;
-
-      let slotStart = currentDay
-        .hour(startHour)
-        .minute(startMin)
-        .second(0)
-        .millisecond(0);
-      const blockEnd = currentDay
-        .hour(endHour)
-        .minute(endMin)
-        .second(0)
-        .millisecond(0);
-
-      while (slotStart.isBefore(blockEnd)) {
-        const slotEnd = slotStart.add(duration, "minute");
-        if (slotEnd.isAfter(blockEnd)) break;
-
-        slots.push({
-          doctorId,
-          startTime: slotStart.toDate(),
-          endTime: slotEnd.toDate(),
-          status: "AVAILABLE",
+      do {
+        const res = await axios.get(baseUrl, {
+          params: { status: "ACTIVE", page, limit: PAGE_LIMIT },
+          headers,
+          timeout: 15000,
         });
 
-        slotStart = slotEnd;
-      }
+        const payload = res.data?.data && !Array.isArray(res.data.data) && Array.isArray(res.data.data.data)
+          ? res.data.data
+          : res.data;
+
+        const batch = Array.isArray(payload?.data) ? payload.data : [];
+        allDoctors.push(...batch);
+
+        totalPages = payload?.pagination?.totalPages || 1;
+        page += 1;
+      } while (page <= totalPages);
+
+      return allDoctors;
+    } catch (err) {
+      lastError = err;
+      console.warn(`[SlotCron] Doctor fetch failed via ${baseUrl}: ${err.message}`);
     }
   }
 
-  if (slots.length === 0) return { generated: 0 };
-
-  const result = await prisma.slot.createMany({
-    data: slots,
-    skipDuplicates: true,
-  });
-
-  return { generated: result.count };
+  throw lastError || new Error("Failed to fetch active doctors");
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -128,47 +102,29 @@ async function runSlotMaintenance() {
   );
 
   // ── Step 1: Delete AVAILABLE slots from yesterday (UAE time) ─────────────
-  // This is the new targeted delete — only yesterday's unbooked slots.
-  // The old deletePastAvailableSlots() deleted ALL past available slots;
-  // we now delegate that work to the new per-day method.
   const { deleted, date: deletedDate } = await slotService.deleteYesterdayAvailableSlots();
   console.log(
     `[SlotCron] Deleted ${deleted} unbooked AVAILABLE slots from ${deletedDate}`,
   );
 
-  // ── Step 2: Fetch all active doctors ─────────────────────────────────────
-  // NOTE: doctor records are in profile-service. Fetch via Gateway or internal URL.
+  // ── Step 2: Fetch all active doctors (paginated) ─────────────────────────
   let doctors = [];
   try {
-    const gatewayUrl = process.env.BASE_URL; // e.g. http://localhost:8080/api/v1/
-    if (!gatewayUrl) throw new Error("BASE_URL not configured");
-
-    const baseUrl = gatewayUrl.endsWith("/") ? gatewayUrl : `${gatewayUrl}/`;
-    const url = `${baseUrl}profiles/doctors?status=ACTIVE`;
-
-    const res = await axios.get(url, {
-      headers: {
-        ...(process.env.INTERNAL_SERVICE_SECRET
-          ? { "x-internal-service-key": process.env.INTERNAL_SERVICE_SECRET }
-          : {}),
-      },
-      timeout: 5000,
-    });
-
-    doctors = res.data?.data || [];
+    doctors = await fetchAllActiveDoctors();
   } catch (err) {
     console.error(`[SlotCron] Failed to fetch active doctors from profile-service: ${err.message}`);
-    return; // Cannot proceed without doctor list
+    throw err;
   }
 
   console.log(
-    `[SlotCron] Extending by one day for ${doctors.length} active doctors`,
+    `[SlotCron] Extending rolling 60-day window for ${doctors.length} active doctors`,
   );
 
   let totalGenerated = 0;
-  let totalSkipped   = 0;
+  let totalSkipped = 0;
+  const extensions = [];
 
-  // ── Step 3: For each doctor, extend slots by exactly one day ─────────────
+  // ── Step 3: For each doctor, fill rolling 60-day window ──────────────────
   for (const doctor of doctors) {
     if (!doctor.schedule) {
       totalSkipped++;
@@ -183,13 +139,13 @@ async function runSlotMaintenance() {
 
       if (generated > 0) {
         console.log(
-          `[SlotCron] Doctor ${doctor.id}: +${generated} slots on ${newDate}`,
+          `[SlotCron] Doctor ${doctor.id}: +${generated} slots (${newDate})`,
         );
         totalGenerated += generated;
+        extensions.push({ doctorId: doctor.id, generated, range: newDate });
       } else if (newDate) {
-        // Doctor has no working hours on that day (e.g. Friday off)
         console.log(
-          `[SlotCron] Doctor ${doctor.id}: no working hours on ${newDate} — skipped`,
+          `[SlotCron] Doctor ${doctor.id}: no working hours in ${newDate} — skipped`,
         );
       }
     } catch (err) {
@@ -203,6 +159,15 @@ async function runSlotMaintenance() {
   console.log(
     `[SlotCron] Done. Deleted: ${deleted} (${deletedDate}), Generated: ${totalGenerated}, Skipped (no schedule): ${totalSkipped}`,
   );
+
+  return {
+    deleted,
+    deletedDate,
+    totalDoctors: doctors.length,
+    totalGenerated,
+    totalSkipped,
+    extensions,
+  };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -229,3 +194,5 @@ cron.schedule(
 console.log(
   "[SlotCron] Slot maintenance cron registered — runs daily at 2AM UAE (22:00 UTC)",
 );
+
+module.exports = { runSlotMaintenance };

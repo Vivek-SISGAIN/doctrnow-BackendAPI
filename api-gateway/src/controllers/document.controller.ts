@@ -58,7 +58,8 @@ export class DocumentController {
       res.status(status).json({
         error: {
           code: 'PROXY_ERROR',
-          message: error.message || 'Internal server error',
+          message: error.data?.message || error.message || 'Internal server error',
+          details: error.data,
           correlationId,
         },
       });

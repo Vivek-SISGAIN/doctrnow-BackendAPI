@@ -772,26 +772,28 @@ class SlotService {
   }
 
   /**
-   * For a single doctor, find the furthest existing slot date and generate
-   * slots for exactly ONE new day beyond it.
-   *
-   * This is called every night for every active doctor, giving a rolling
-   * window that advances by one day each night without ever shrinking.
+   * Extend slots for a single doctor so their rolling 60-day window
+   * (today through today + 60 days in UAE time) is always populated.
    *
    * Logic:
-   *   1. Find the furthest slot (max startTime) for this doctor — any status.
-   *      We check ALL statuses (not just AVAILABLE) so that booked slots
-   *      at the end of the window still anchor the extension point correctly.
-   *   2. The "new day" = the calendar day after that furthest slot's date (UAE time).
-   *   3. Generate slots for that entire new day using the doctor's schedule.
-   *   4. Insert with skipDuplicates:true so re-runs are safe.
+   *   1. Find the furthest existing slot (max startTime, any status).
+   *   2. Start from max(today, day after lastSlot) in UAE time.
+   *      If the doctor has no slots at all, start from today.
+   *   3. Generate slots across the entire [generateFrom, today + 60 days) range.
+   *      Generating the full gap (instead of only lastSlot + 1 day) ensures:
+   *        - Doctors with days off do not get permanently stuck on an off-day.
+   *        - Missed cron runs (downtime/restarts) catch up automatically.
+   *   4. Insert with skipDuplicates: true so re-runs are idempotent.
    *
-   * @param {string}              doctorId
-   * @param {Object}              schedule  - doctor's weekly schedule JSON
-   * @returns {{ generated: number, newDate: string | null }}
+   * @param {string} doctorId
+   * @param {Object} schedule - doctor's weekly schedule JSON
+   * @returns {Promise<{ generated: number, newDate: string | null }>}
    */
   async extendSlotsByOneDay(doctorId, schedule) {
     if (!schedule) return { generated: 0, newDate: null };
+
+    const todayStart = dayjs().tz(UAE_TZ).startOf("day");
+    const windowEnd = todayStart.add(60, "day");
 
     // Find the furthest slot for this doctor (any status)
     const lastSlot = await prisma.slot.findFirst({
@@ -800,33 +802,29 @@ class SlotService {
       select: { startTime: true },
     });
 
-    // If the doctor has no slots at all, do not generate here —
-    // the 60-day initial fill cron handles first-time generation.
-    if (!lastSlot) {
+    const afterLastSlot = lastSlot
+      ? dayjs(lastSlot.startTime).tz(UAE_TZ).add(1, "day").startOf("day")
+      : todayStart;
+
+    const generateFrom = afterLastSlot.isBefore(todayStart)
+      ? todayStart
+      : afterLastSlot;
+
+    if (!generateFrom.isBefore(windowEnd)) {
       return { generated: 0, newDate: null };
     }
 
-    // The new day to generate = day after the last existing slot
-    const newDayStart = dayjs(lastSlot.startTime)
-      .tz(UAE_TZ)
-      .add(1, "day")
-      .startOf("day");
+    const rangeLabel = `${generateFrom.format("YYYY-MM-DD")}..${windowEnd.subtract(1, "day").format("YYYY-MM-DD")}`;
 
-    const newDayEnd = newDayStart.add(1, "day"); // exclusive end for generation loop
-
-    const newDateLabel = newDayStart.format("YYYY-MM-DD");
-
-    // Generate slots for exactly that one day using the existing schedule helper
     const generatedSlots = this._generateSlotsFromSchedule(
       doctorId,
       schedule,
-      newDayStart.toDate(),
-      newDayEnd.toDate(),
+      generateFrom.toDate(),
+      windowEnd.toDate(),
     );
 
     if (generatedSlots.length === 0) {
-      // Doctor has no working hours on this day of the week — that is fine
-      return { generated: 0, newDate: newDateLabel };
+      return { generated: 0, newDate: rangeLabel };
     }
 
     const result = await prisma.slot.createMany({
@@ -836,10 +834,10 @@ class SlotService {
         endTime: new Date(slot.endTime),
         status: "AVAILABLE",
       })),
-      skipDuplicates: true, // safe against re-runs on same night
+      skipDuplicates: true,
     });
 
-    return { generated: result.count, newDate: newDateLabel };
+    return { generated: result.count, newDate: rangeLabel };
   }
 }
 

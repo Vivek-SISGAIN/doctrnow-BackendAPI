@@ -3,12 +3,110 @@
 const stripe = require('../config/stripeClient');
 const prisma = require('../config/prismaClient');
 const axios = require('axios');
+const { executeRefundWorkflow } = require('./refundEngine.service');
 
 const APPOINTMENT_URL = (process.env.APPOINTMENT_SERVICE_URL || 'http://localhost:3003').replace(/\/+$/, '');
 const INTERNAL_SECRET = process.env.INTERNAL_SERVICE_SECRET;
 
+const ACTIVE_REFUND_STATUSES = [
+  'REQUESTED',
+  'UNDER_REVIEW',
+  'APPROVED',
+  'SUBMITTED_TO_PSP',
+  'PROCESSING',
+  'COMPLETED',
+  'PENDING',
+  'PROCESSED',
+];
+
 function internalHeaders() {
   return { 'x-internal-sig': INTERNAL_SECRET };
+}
+
+function hasActiveOrCompletedRefund(transaction) {
+  if (!transaction) return false;
+  if (transaction.status === 'REFUNDED') return true;
+  return (transaction.refunds || []).some((r) => ACTIVE_REFUND_STATUSES.includes(r.status));
+}
+
+/**
+ * Notifies appointment-service that payment succeeded.
+ * If the appointment no longer exists (404) or was already cancelled / cannot be confirmed (409/422),
+ * immediately triggers a 100% ORPHAN_PAYMENT_BOOKING_FAILED refund so the patient is never charged
+ * for a failed booking.
+ */
+async function notifyAppointmentPaidOrAutoRefund(transaction) {
+  if (!transaction?.appointmentId) {
+    return { bookingFailed: false, refunded: false, transaction };
+  }
+
+  try {
+    await axios.patch(
+      `${APPOINTMENT_URL}/api/appointments/internal/${transaction.appointmentId}/payment-outcome`,
+      { outcome: 'PAID' },
+      { headers: internalHeaders(), timeout: 5000 }
+    );
+    return { bookingFailed: false, refunded: false, transaction };
+  } catch (appErr) {
+    const errStatus = appErr?.response?.status;
+    const errMessage = appErr?.response?.data?.message || appErr.message;
+
+    if (![404, 409, 422].includes(errStatus)) {
+      console.error(
+        `[reconcile] Transient error updating appointment ${transaction.appointmentId} to PAID:`,
+        appErr?.response?.data || appErr.message
+      );
+      return { bookingFailed: false, refunded: false, transaction };
+    }
+
+    console.warn(
+      `[reconcile] Appointment ${transaction.appointmentId} returned HTTP ${errStatus} (${errMessage}) after payment succeeded. Checking orphan auto-refund...`
+    );
+
+    const txWithRefunds = transaction.refunds
+      ? transaction
+      : await prisma.transaction.findUnique({
+          where: { id: transaction.id },
+          include: { refunds: true },
+        });
+
+    if (hasActiveOrCompletedRefund(txWithRefunds)) {
+      return { bookingFailed: true, refunded: true, transaction: txWithRefunds };
+    }
+
+    if (!txWithRefunds?.stripePaymentIntentId || !txWithRefunds?.stripeConnectedAccountId) {
+      console.warn(`[reconcile] Cannot auto-refund transaction ${transaction.id}: missing Stripe paymentIntentId or connectedAccountId.`);
+      return { bookingFailed: true, refunded: false, transaction: txWithRefunds || transaction };
+    }
+
+    try {
+      await executeRefundWorkflow({
+        transactionId: txWithRefunds.id,
+        appointmentId: txWithRefunds.appointmentId,
+        amount: Number(txWithRefunds.grossAmount || 0),
+        reasonCategory: 'ORPHAN_PAYMENT_BOOKING_FAILED',
+        reason: `Automatic full refund: booking failed (${errMessage}) after payment succeeded.`,
+        initiatedBy: 'SYSTEM',
+        initiatedByRole: 'SYSTEM',
+        autoApprove: true,
+        metadata: {
+          appointmentHttpStatus: errStatus,
+          appointmentError: errMessage,
+        },
+      });
+
+      const refreshed = await prisma.transaction.findUnique({
+        where: { id: txWithRefunds.id },
+        include: { refunds: true },
+      });
+
+      console.log(`[reconcile] Auto-refunded orphan payment transaction ${txWithRefunds.id} (appointment ${txWithRefunds.appointmentId}).`);
+      return { bookingFailed: true, refunded: true, transaction: refreshed || txWithRefunds };
+    } catch (refundErr) {
+      console.error(`[reconcile] Failed to auto-refund orphan transaction ${txWithRefunds.id}:`, refundErr.message);
+      return { bookingFailed: true, refunded: false, transaction: txWithRefunds };
+    }
+  }
 }
 
 /**
@@ -38,22 +136,25 @@ async function reconcileCheckoutSession({ sessionId, appointmentId, transactionI
     return { success: false, message: 'Transaction not found in database.' };
   }
 
-  // If already SUCCESS and paidAt is populated, ensure appointment is marked PAID and return
+  // If already SUCCESS and paidAt is populated, ensure appointment is marked PAID (or auto-refund if orphan) and return
   if (transaction.status === 'SUCCESS' && transaction.paidAt) {
-    // Best-effort ensure appointment is marked PAID (in case webhook was missed earlier)
-    try {
-      await axios.patch(
-        `${APPOINTMENT_URL}/api/appointments/internal/${transaction.appointmentId}/payment-outcome`,
-        { outcome: 'PAID' },
-        { headers: internalHeaders() }
-      );
-    } catch (_) {}
+    const outcome = await notifyAppointmentPaidOrAutoRefund(transaction);
+    if (outcome.refunded) {
+      return {
+        success: true,
+        status: 'REFUNDED',
+        bookingFailed: true,
+        refunded: true,
+        alreadyReconciled: true,
+        transaction: outcome.transaction,
+      };
+    }
 
     return {
       success: true,
       status: 'PAID',
       alreadyReconciled: true,
-      transaction,
+      transaction: outcome.transaction,
     };
   }
 
@@ -128,25 +229,27 @@ async function reconcileCheckoutSession({ sessionId, appointmentId, transactionI
         },
       });
 
-      // Notify appointment service that payment is complete
-      try {
-        await axios.patch(
-          `${APPOINTMENT_URL}/api/appointments/internal/${transaction.appointmentId}/payment-outcome`,
-          { outcome: 'PAID' },
-          { headers: internalHeaders() }
-        );
-        console.log(`[reconcile] Successfully marked appointment ${transaction.appointmentId} as PAID via PaymentIntent`);
-      } catch (appErr) {
-        console.error(
-          `[reconcile] Failed to update appointment status to PAID for ${transaction.appointmentId}:`,
-          appErr?.response?.data || appErr.message
-        );
+      const updatedWithRefunds = await prisma.transaction.findUnique({
+        where: { id: updated.id },
+        include: { refunds: true },
+      });
+
+      const outcome = await notifyAppointmentPaidOrAutoRefund(updatedWithRefunds || updated);
+      if (outcome.refunded) {
+        return {
+          success: true,
+          status: 'REFUNDED',
+          bookingFailed: true,
+          refunded: true,
+          reconciled: true,
+          transaction: outcome.transaction,
+        };
       }
 
       return {
         success: true,
         status: 'PAID',
-        transaction: updated,
+        transaction: outcome.transaction,
       };
     } else if (pi.status === 'canceled') {
       await prisma.transaction.update({
@@ -267,26 +370,28 @@ async function reconcileCheckoutSession({ sessionId, appointmentId, transactionI
       },
     });
 
-    // Notify appointment service that payment is complete
-    try {
-      await axios.patch(
-        `${APPOINTMENT_URL}/api/appointments/internal/${transaction.appointmentId}/payment-outcome`,
-        { outcome: 'PAID' },
-        { headers: internalHeaders() }
-      );
-      console.log(`[reconcile] Successfully marked appointment ${transaction.appointmentId} as PAID`);
-    } catch (appErr) {
-      console.error(
-        `[reconcile] Failed to update appointment status to PAID for ${transaction.appointmentId}:`,
-        appErr?.response?.data || appErr.message
-      );
+    const updatedWithRefunds = await prisma.transaction.findUnique({
+      where: { id: updated.id },
+      include: { refunds: true },
+    });
+
+    const outcome = await notifyAppointmentPaidOrAutoRefund(updatedWithRefunds || updated);
+    if (outcome.refunded) {
+      return {
+        success: true,
+        status: 'REFUNDED',
+        bookingFailed: true,
+        refunded: true,
+        reconciled: true,
+        transaction: outcome.transaction,
+      };
     }
 
     return {
       success: true,
       status: 'PAID',
       reconciled: true,
-      transaction: updated,
+      transaction: outcome.transaction,
     };
   }
 
@@ -423,9 +528,45 @@ async function syncRefundsForTransaction(transaction) {
   return { ...transaction, refunds: updatedRefunds };
 }
 
+/**
+ * Safety-net scanner for paid transactions whose appointment is missing (404) or cancelled (409/422).
+ * Automatically triggers ORPHAN_PAYMENT_BOOKING_FAILED refunds so patients are never charged for failed bookings.
+ */
+async function scanAndRefundOrphanPaidTransactions(minAgeMinutes = 1) {
+  const maxAge = new Date(Date.now() - 48 * 60 * 60 * 1000);
+  const minAge = new Date(Date.now() - minAgeMinutes * 60 * 1000);
+
+  const paidTxns = await prisma.transaction.findMany({
+    where: {
+      status: 'SUCCESS',
+      paidAt: { not: null, lt: minAge, gt: maxAge },
+      stripePaymentIntentId: { not: null },
+      stripeConnectedAccountId: { not: null },
+      refunds: { none: {} },
+    },
+    include: { refunds: true },
+    take: 25,
+    orderBy: { paidAt: 'asc' },
+  });
+
+  if (paidTxns.length === 0) return { checked: 0, refundedCount: 0 };
+
+  let refundedCount = 0;
+  for (const txn of paidTxns) {
+    const outcome = await notifyAppointmentPaidOrAutoRefund(txn);
+    if (outcome.refunded) {
+      refundedCount += 1;
+    }
+  }
+
+  return { checked: paidTxns.length, refundedCount };
+}
+
 module.exports = {
   reconcileCheckoutSession,
   scanAndReconcileStuckTransactions,
+  scanAndRefundOrphanPaidTransactions,
+  notifyAppointmentPaidOrAutoRefund,
   verifyAndSyncRefund,
   syncRefundsForTransaction,
 };

@@ -7,37 +7,42 @@ const gatewayBaseUrl = () => {
   return base.endsWith('/') ? base : `${base}/`;
 };
 
-const notifyAppointmentCompleted = (appointmentId) => {
+const notifyAppointmentCompleted = async (appointmentId) => {
   if (!appointmentId) return;
 
-  (async () => {
-    try {
-      const response = await fetch(`${gatewayBaseUrl()}appointments/${encodeURIComponent(appointmentId)}/complete`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(process.env.INTERNAL_SERVICE_SECRET
-            ? { 'x-internal-service-key': process.env.INTERNAL_SERVICE_SECRET }
-            : {}),
-          ...(process.env.INTERNAL_SECRET ? { 'x-internal-secret': process.env.INTERNAL_SECRET } : {}),
-        },
-      });
+  const directBase = process.env.APPOINTMENT_SERVICE_URL
+    ? `${process.env.APPOINTMENT_SERVICE_URL.replace(/\/+$/, '')}/api/`
+    : null;
+  const targetUrl = `${directBase || gatewayBaseUrl()}appointments/${encodeURIComponent(appointmentId)}/complete`;
 
-      if (!response.ok) {
-        const body = await response.text();
-        console.warn('[ConsultationService] Failed to mark appointment completed via gateway:', {
-          appointmentId,
-          status: response.status,
-          body,
-        });
-      }
-    } catch (error) {
-      console.warn('[ConsultationService] Appointment completion callback failed:', {
+  try {
+    const response = await fetch(targetUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(process.env.INTERNAL_SERVICE_SECRET
+          ? { 'x-internal-service-key': process.env.INTERNAL_SERVICE_SECRET }
+          : {}),
+        ...(process.env.INTERNAL_SECRET ? { 'x-internal-secret': process.env.INTERNAL_SECRET } : {}),
+      },
+    });
+
+    if (!response.ok) {
+      const body = await response.text();
+      console.warn('[ConsultationService] Failed to mark appointment completed:', {
         appointmentId,
-        error: error.message,
+        targetUrl,
+        status: response.status,
+        body,
       });
     }
-  })();
+  } catch (error) {
+    console.warn('[ConsultationService] Appointment completion callback failed:', {
+      appointmentId,
+      targetUrl,
+      error: error.message,
+    });
+  }
 };
 
 class ConsultationService {
@@ -327,7 +332,7 @@ class ConsultationService {
       }
     });
 
-    notifyAppointmentCompleted(appointmentId);
+    await notifyAppointmentCompleted(appointmentId);
 
     return { consultation: updated, endedBy };
   }
@@ -368,7 +373,7 @@ class ConsultationService {
       }
     });
 
-    notifyAppointmentCompleted(updated.appointmentId);
+    await notifyAppointmentCompleted(updated.appointmentId);
 
     return updated;
   }

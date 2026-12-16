@@ -169,14 +169,19 @@ class S3Service {
       return destKey;
     }
     try {
+      const encodedSourceKey = sourceKey.split('/').map(encodeURIComponent).join('/');
       const copyCommand = new CopyObjectCommand({
         Bucket: this.bucketName,
-        CopySource: `${this.bucketName}/${sourceKey}`,
+        CopySource: `${this.bucketName}/${encodedSourceKey}`,
         Key: destKey,
       });
       await this.s3Client.send(copyCommand);
       console.log(`[S3Service] Copied ${sourceKey} -> ${destKey}`);
-      await this.deleteObject(sourceKey);
+      try {
+        await this.deleteObject(sourceKey);
+      } catch (cleanupErr) {
+        console.warn(`[S3Service] Temp cleanup skipped for ${sourceKey} (${cleanupErr.name || cleanupErr.message})`);
+      }
       return destKey;
     } catch (error) {
       console.error(`[S3Service] Error moving object from ${sourceKey} to ${destKey}:`, error);

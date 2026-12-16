@@ -10,7 +10,7 @@
 'use strict';
 
 const cron = require('node-cron');
-const { scanAndReconcileStuckTransactions } = require('../services/reconciliation.service');
+const { scanAndReconcileStuckTransactions, scanAndRefundOrphanPaidTransactions } = require('../services/reconciliation.service');
 const { reconcileStuckRefunds } = require('../jobs/reconcileStuckCheckouts');
 
 cron.schedule('*/2 * * * *', async () => {
@@ -21,6 +21,15 @@ cron.schedule('*/2 * * * *', async () => {
     }
   } catch (err) {
     console.error('[cron:reconcile] Stuck transactions scan failed:', err.message);
+  }
+
+  try {
+    const orphanRes = await scanAndRefundOrphanPaidTransactions(1);
+    if (orphanRes.refundedCount > 0) {
+      console.log(`[cron:reconcile] Auto-refunded ${orphanRes.refundedCount} orphan paid transactions.`);
+    }
+  } catch (err) {
+    console.error('[cron:reconcile] Orphan paid transactions scan failed:', err.message);
   }
 
   try {
