@@ -218,6 +218,11 @@ enum TICKET_ACTOR {
   SYSTEM
 }
 
+enum TICKET_TARGET_SCOPE {
+  SUPER_ADMIN
+  HOSPITAL_ADMIN
+}
+
 model SupportTicket {
   id          String          @id @default(uuid())
   ticketCode  String          @unique @map("ticket_code") // e.g. TK-001
@@ -225,6 +230,9 @@ model SupportTicket {
   // Creator info (stored at creation time for quick display)
   userId      String          @map("user_id")
   userRole    String          @map("user_role") // PATIENT | DOCTOR | HOSPITAL_ADMIN
+  hospitalId  String?         @map("hospital_id")
+  targetScope TICKET_TARGET_SCOPE @default(SUPER_ADMIN) @map("target_scope")
+  escalatedAt DateTime?       @map("escalated_at")
 
   // Ticket fields
   category    TICKET_CATEGORY
@@ -244,6 +252,7 @@ model SupportTicket {
   // Relations
   timeline    TicketTimeline[]
 
+  @@index([hospitalId, targetScope])
   @@map("support_tickets")
 }
 

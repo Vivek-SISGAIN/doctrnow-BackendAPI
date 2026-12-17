@@ -14,6 +14,7 @@ import prisma from "../prisma/client.js";
 import { fetchUserProfile, fetchUserProfilesBatch } from "./profile.integration.js";
 import {
   notifyTicketCreated,
+  notifyTicketEscalated,
   notifyStatusUpdated,
   notifyAdminReplied,
   notifyUserReplied,
@@ -60,25 +61,42 @@ function formatTicket(ticket, profileMap = {}) {
     description: ticket.description,
     status: ticket.status,
     priority: ticket.priority,
+    hospitalId: ticket.hospitalId ?? null,
+    targetScope: ticket.targetScope ?? "SUPER_ADMIN",
+    escalatedAt: ticket.escalatedAt ?? null,
     assignedToId: ticket.assignedToId ?? null,
     createdAt: ticket.createdAt,
     updatedAt: ticket.updatedAt,
     // Aggregated user info — no extra API call required by frontend
     user: profile
       ? {
+        profileId: profile.profileId ?? null,
         userId: profile.userId,
-        name: `${profile.firstName} ${profile.lastName}`.trim(),
+        name: `${profile.firstName} ${profile.lastName}`.trim() || profile.email || "User",
         email: profile.email,
         phone: profile.phone,
         avatarUrl: profile.avatarUrl,
+        hospitalId: profile.hospitalId ?? ticket.hospitalId ?? null,
+        mrn: profile.mrn ?? null,
+        specialization: profile.specialization ?? null,
+        licenseNumber: profile.licenseNumber ?? null,
+        emiratesId: profile.emiratesId ?? null,
+        gender: profile.gender ?? null,
         role: ticket.userRole,
       }
       : {
+        profileId: null,
         userId: ticket.userId,
         name: "Unknown User",
         email: "",
         phone: "",
         avatarUrl: null,
+        hospitalId: ticket.hospitalId ?? null,
+        mrn: null,
+        specialization: null,
+        licenseNumber: null,
+        emiratesId: null,
+        gender: null,
         role: ticket.userRole,
       },
     // Timeline entries — actor field tells frontend if it was user or admin
@@ -105,12 +123,26 @@ class TicketService {
    */
   async createTicket(data) {
     const ticketCode = await generateTicketCode();
+    const upperRole = (data.userRole || "").toUpperCase();
+    const profile = await fetchUserProfile(data.userId, data.userRole);
+    const resolvedHospitalId = profile?.hospitalId ?? data.hospitalId ?? null;
+
+    // Tiered routing:
+    // - DOCTOR affiliated with a hospital -> HOSPITAL_ADMIN (L1) unless it's a platform-level "Technical Issue"
+    // - PATIENT / HOSPITAL_ADMIN / independent DOCTOR -> SUPER_ADMIN
+    const isDoctorOpsTicket =
+      upperRole === "DOCTOR" &&
+      Boolean(resolvedHospitalId) &&
+      data.category !== "Technical Issue";
+    const targetScope = isDoctorOpsTicket ? "HOSPITAL_ADMIN" : "SUPER_ADMIN";
 
     const ticket = await prisma.supportTicket.create({
       data: {
         ticketCode,
         userId: data.userId,
         userRole: data.userRole,
+        hospitalId: resolvedHospitalId,
+        targetScope,
         category: toCategoryEnum(data.category),
         subject: data.subject,
         description: data.description,
@@ -118,7 +150,10 @@ class TicketService {
         status: "open",
         timeline: {
           create: {
-            text: "Ticket submitted",
+            text:
+              targetScope === "HOSPITAL_ADMIN"
+                ? "Ticket submitted to Hospital Admin"
+                : "Ticket submitted to Platform Support",
             actor: "USER",
             userId: data.userId,
             isSystem: true,
@@ -129,35 +164,53 @@ class TicketService {
     });
 
     // Fire notification async — do not await so we don't block the response
-    notifyTicketCreated({ ticket }).catch(() => { });
+    notifyTicketEscalated({ ticket }).catch(() => { });
 
-    const profile = await fetchUserProfile(ticket.userId, ticket.userRole);
     const profileMap = profile ? { [ticket.userId]: profile } : {};
     return formatTicket(ticket, profileMap);
   }
 
   /**
-   * List tickets.
-   * - Users: only see their own tickets (filtered by userId).
-   * - Admins: see all tickets (no userId filter).
-   * Includes aggregated user profile for each ticket.
-   *
-   * @param {{ userId?, role, status?, category?, priority?, search?, page, limit }} opts
+   * Build Prisma `where` clause for a caller's role and requested scope.
    */
-  async getTickets({ userId, role, status, category, priority, search, page = 1, limit = 20 }) {
-    const isAdmin = role === "SUPER_ADMIN";
-    const skip = (page - 1) * limit;
-
-    const where = {};
-
-    // Non-admins can only see their own tickets
-    if (!isAdmin && userId) {
-      where.userId = userId;
+  async _buildAccessWhere({ userId, role, scope }) {
+    const upperRole = (role || "").toUpperCase();
+    if (upperRole === "SUPER_ADMIN") {
+      if (scope === "all") return {};
+      return { targetScope: "SUPER_ADMIN" };
     }
 
-    if (status) where.status = status;
+    if (upperRole === "HOSPITAL_ADMIN" && scope === "hospital") {
+      const adminProfile = await fetchUserProfile(userId, "HOSPITAL_ADMIN");
+      if (!adminProfile?.hospitalId) {
+        // No hospital linked -> return impossible filter so no other tenant's tickets leak
+        return { id: "__none__" };
+      }
+      return {
+        hospitalId: adminProfile.hospitalId,
+        targetScope: "HOSPITAL_ADMIN",
+      };
+    }
+
+    return userId ? { userId } : { id: "__none__" };
+  }
+
+  /**
+   * List tickets.
+   * - PATIENT / DOCTOR: own tickets.
+   * - HOSPITAL_ADMIN: scope="hospital" (their doctors' L1 tickets) or scope="mine" (own tickets to Super Admin).
+   * - SUPER_ADMIN: targetScope="SUPER_ADMIN" (Patients, Hospital Admins, escalated Doctor tickets, platform bugs).
+   */
+  async getTickets({ userId, role, status, category, priority, search, scope, filterUserRole, page = 1, limit = 20 }) {
+    const skip = (page - 1) * limit;
+    const where = await this._buildAccessWhere({ userId, role, scope });
+
+    if (status && status !== "all") where.status = status;
     if (priority) where.priority = priority;
     if (category) where.category = toCategoryEnum(category);
+    if (filterUserRole && (role || "").toUpperCase() === "SUPER_ADMIN") {
+      where.userRole = filterUserRole;
+    }
 
     if (search) {
       where.OR = [
@@ -198,13 +251,18 @@ class TicketService {
     };
   }
 
+  async _canActAsHospitalAdmin(ticket, userId, role) {
+    if ((role || "").toUpperCase() !== "HOSPITAL_ADMIN") return false;
+    if (ticket.targetScope !== "HOSPITAL_ADMIN" || !ticket.hospitalId) return false;
+    const adminProfile = await fetchUserProfile(userId, "HOSPITAL_ADMIN");
+    return Boolean(adminProfile?.hospitalId && adminProfile.hospitalId === ticket.hospitalId);
+  }
+
   /**
    * Get full ticket details including entire timeline.
-   * - Users can only fetch their own ticket.
-   * - Admins can fetch any ticket.
    */
   async getTicketById({ ticketId, userId, role }) {
-    const isAdmin = role === "SUPER_ADMIN";
+    const isSuperAdmin = (role || "").toUpperCase() === "SUPER_ADMIN";
 
     const ticket = await prisma.supportTicket.findUnique({
       where: { id: ticketId },
@@ -219,8 +277,9 @@ class TicketService {
       throw err;
     }
 
-    // Access control: non-admins can only see their own tickets
-    if (!isAdmin && ticket.userId !== userId) {
+    const isHospitalAdmin = await this._canActAsHospitalAdmin(ticket, userId, role);
+
+    if (!isSuperAdmin && !isHospitalAdmin && ticket.userId !== userId) {
       const err = new Error("Forbidden");
       err.statusCode = 403;
       throw err;
@@ -232,9 +291,8 @@ class TicketService {
   }
 
   /**
-   * Update ticket status and/or priority. Admin only.
-   * Adds a system timeline entry recording the change.
-   * Fires a notification to the ticket owner.
+   * Update ticket status and/or priority.
+   * Access: SUPER_ADMIN | HOSPITAL_ADMIN (for own hospital L1 tickets) | Owner (close only)
    */
   async updateTicketStatus({ ticketId, userId, role, status, priority }) {
     const existing = await prisma.supportTicket.findUnique({ where: { id: ticketId } });
@@ -244,9 +302,10 @@ class TicketService {
       throw err;
     }
 
-    const isAdmin = role === "SUPER_ADMIN";
+    const isSuperAdmin = (role || "").toUpperCase() === "SUPER_ADMIN";
+    const isHospitalAdmin = await this._canActAsHospitalAdmin(existing, userId, role);
+    const isAdmin = isSuperAdmin || isHospitalAdmin;
 
-    // Non-admins can only CLOSE their own tickets
     if (!isAdmin) {
       if (existing.userId !== userId) {
         const err = new Error("Forbidden");
@@ -273,7 +332,9 @@ class TicketService {
 
       let entryText = `Status changed to "${status.replace(/_/g, " ")}"`;
       if (status === "closed") {
-        entryText = isAdmin ? "Ticket closed by admin" : "Ticket closed by user";
+        entryText = isAdmin
+          ? `Ticket closed by ${isHospitalAdmin ? "hospital admin" : "admin"}`
+          : "Ticket closed by user";
       }
 
       systemEntries.push({
@@ -305,7 +366,6 @@ class TicketService {
       include: { timeline: { orderBy: { createdAt: "desc" } } },
     });
 
-    // Notify the ticket owner or admins depending on who closed it
     if (status) {
       notifyStatusUpdated({ ticket, newStatus: status, actorRole: role }).catch(() => { });
     }
@@ -317,8 +377,6 @@ class TicketService {
 
   /**
    * Add a reply/comment to the ticket timeline.
-   * - actor "USER": fires notification to admins.
-   * - actor "ADMIN": fires notification to the user.
    */
   async addTimelineEntry({ ticketId, actorId, actorRole, text }) {
     const existing = await prisma.supportTicket.findUnique({ where: { id: ticketId } });
@@ -328,15 +386,16 @@ class TicketService {
       throw err;
     }
 
-    // Non-admins can only reply to their own tickets
-    const isAdmin = actorRole === "SUPER_ADMIN";
+    const isSuperAdmin = (actorRole || "").toUpperCase() === "SUPER_ADMIN";
+    const isHospitalAdmin = await this._canActAsHospitalAdmin(existing, actorId, actorRole);
+    const isAdmin = isSuperAdmin || isHospitalAdmin;
+
     if (!isAdmin && existing.userId !== actorId) {
       const err = new Error("Forbidden");
       err.statusCode = 403;
       throw err;
     }
 
-    // Cannot reply to resolved/closed tickets (unless admin)
     if (!isAdmin && (existing.status === "resolved" || existing.status === "closed")) {
       const err = new Error("Cannot reply to a resolved or closed ticket");
       err.statusCode = 400;
@@ -356,7 +415,6 @@ class TicketService {
       include: { timeline: { orderBy: { createdAt: "desc" } } },
     });
 
-    // Fire notifications
     if (isAdmin) {
       notifyAdminReplied({ ticket }).catch(() => { });
     } else {
@@ -369,12 +427,57 @@ class TicketService {
   }
 
   /**
-   * Get summary stats for the dashboard.
-   * Admins see platform-wide; users see their own.
+   * Escalate a HOSPITAL_ADMIN-scoped ticket to Platform SUPER_ADMIN.
    */
-  async getStats({ userId, role }) {
-    const isAdmin = role === "SUPER_ADMIN";
-    const base = isAdmin ? {} : { userId };
+  async escalateTicket({ ticketId, actorId, actorRole, note }) {
+    const existing = await prisma.supportTicket.findUnique({ where: { id: ticketId } });
+    if (!existing) {
+      const err = new Error("Ticket not found");
+      err.statusCode = 404;
+      throw err;
+    }
+
+    const canEscalate = await this._canActAsHospitalAdmin(existing, actorId, actorRole);
+    if (!canEscalate) {
+      const err = new Error("Forbidden: only the assigned Hospital Admin can escalate this ticket");
+      err.statusCode = 403;
+      throw err;
+    }
+
+    const timelineText = note?.trim()
+      ? `Escalated to Platform Support by Hospital Admin: "${note.trim()}"`
+      : "Escalated to Platform Support by Hospital Admin";
+
+    const ticket = await prisma.supportTicket.update({
+      where: { id: ticketId },
+      data: {
+        targetScope: "SUPER_ADMIN",
+        escalatedAt: new Date(),
+        updatedAt: new Date(),
+        timeline: {
+          create: {
+            text: timelineText,
+            actor: "SYSTEM",
+            userId: actorId,
+            isSystem: true,
+          },
+        },
+      },
+      include: { timeline: { orderBy: { createdAt: "desc" } } },
+    });
+
+    notifyTicketEscalated({ ticket }).catch(() => { });
+
+    const profile = await fetchUserProfile(ticket.userId, ticket.userRole);
+    const profileMap = profile ? { [ticket.userId]: profile } : {};
+    return formatTicket(ticket, profileMap);
+  }
+
+  /**
+   * Get summary stats for the dashboard.
+   */
+  async getStats({ userId, role, scope }) {
+    const base = await this._buildAccessWhere({ userId, role, scope });
 
     const [total, open, inProgress, resolved, closed] = await Promise.all([
       prisma.supportTicket.count({ where: base }),

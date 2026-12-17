@@ -23,5 +23,6 @@ router.get("/stats", ticketController.getStats);
 router.get("/:id", ticketController.getTicketById);
 router.patch("/:id/status", ticketController.updateTicketStatus);
 router.post("/:id/reply", ticketController.addReply);
+router.post("/:id/escalate", ticketController.escalateTicket);
 
 export default router;

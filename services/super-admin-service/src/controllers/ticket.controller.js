@@ -24,7 +24,7 @@ class TicketController {
       return res.status(401).json({ success: false, message: "Unauthorised: x-user-id header missing" });
     }
 
-    const { category, subject, description, priority } = req.body;
+    const { category, subject, description, priority, hospitalId } = req.body;
 
     if (!category || !subject || !description) {
       return res.status(400).json({
@@ -40,6 +40,7 @@ class TicketController {
       subject,
       description,
       priority: priority || "Medium",
+      hospitalId,
     });
 
     res.status(201).json({
@@ -58,7 +59,7 @@ class TicketController {
     const userId = req.headers["x-user-id"];
     const role = req.headers["x-user-role"];
 
-    const { status, category, priority, search, page = 1, limit = 20 } = req.query;
+    const { status, category, priority, search, scope, userRole: filterUserRole, page = 1, limit = 20 } = req.query;
 
     const result = await ticketService.getTickets({
       userId,
@@ -67,6 +68,8 @@ class TicketController {
       category,
       priority,
       search,
+      scope,
+      filterUserRole,
       page: Number(page),
       limit: Number(limit),
     });
@@ -86,8 +89,9 @@ class TicketController {
   getStats = asyncHandler(async (req, res) => {
     const userId = req.headers["x-user-id"];
     const role = req.headers["x-user-role"];
+    const { scope } = req.query;
 
-    const stats = await ticketService.getStats({ userId, role });
+    const stats = await ticketService.getStats({ userId, role, scope });
 
     res.status(200).json({ success: true, data: stats });
   });
@@ -165,6 +169,30 @@ class TicketController {
     res.status(201).json({
       success: true,
       message: "Reply added successfully",
+      data: ticket,
+    });
+  });
+
+  /**
+   * POST /api/super-admins/tickets/:id/escalate
+   * Escalate a HOSPITAL_ADMIN-scoped ticket to SUPER_ADMIN.
+   * Access: HOSPITAL_ADMIN owning the ticket's hospital
+   */
+  escalateTicket = asyncHandler(async (req, res) => {
+    const actorId = req.headers["x-user-id"];
+    const actorRole = req.headers["x-user-role"];
+    const { note } = req.body || {};
+
+    const ticket = await ticketService.escalateTicket({
+      ticketId: req.params.id,
+      actorId,
+      actorRole,
+      note,
+    });
+
+    res.status(200).json({
+      success: true,
+      message: "Ticket escalated to Platform Support",
       data: ticket,
     });
   });

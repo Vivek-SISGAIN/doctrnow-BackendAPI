@@ -108,13 +108,26 @@ export async function fetchUserProfilesBatch(users) {
  */
 function normaliseProfile(profile, fallbackUserId, role) {
   if (!profile) return null;
+  const firstName = profile.firstName ?? profile.first_name ?? profile.fullName ?? profile.name ?? "";
+  const lastName = profile.lastName ?? profile.last_name ?? "";
+  const specialization = [profile.primarySpecialization, profile.subSpecialization]
+    .filter((v) => Boolean(v && String(v).trim() && String(v).trim().toLowerCase() !== "nothing"))
+    .join(" / ") || null;
+
   return {
-    userId:     profile.userId   ?? profile.user_id   ?? fallbackUserId,
-    firstName:  profile.firstName ?? profile.first_name ?? profile.name ?? "",
-    lastName:   profile.lastName  ?? profile.last_name  ?? "",
-    email:      profile.email     ?? "",
-    phone:      profile.phone     ?? profile.phoneNumber ?? "",
-    avatarUrl:  profile.avatarUrl ?? profile.avatar_url ?? profile.profileImage ?? null,
-    role:       role,
+    profileId:      profile.id ?? null,
+    userId:         profile.userId   ?? profile.user_id   ?? fallbackUserId,
+    firstName,
+    lastName,
+    email:          profile.email     ?? "",
+    phone:          profile.phone     ?? profile.phoneNumber ?? profile.mobile ?? profile.mobileNumber ?? "",
+    avatarUrl:      profile.avatarUrl ?? profile.avatar_url ?? profile.profileImage ?? null,
+    hospitalId:     profile.hospitalId ?? profile.hospital_id ?? (Array.isArray(profile.assignedHospitalIds) ? profile.assignedHospitalIds[0] : null) ?? null,
+    mrn:            profile.mrn ?? null,
+    specialization,
+    licenseNumber:  profile.licenseNumber ?? null,
+    emiratesId:     profile.emiratesId ?? null,
+    gender:         profile.gender ?? null,
+    role:           role,
   };
 }
