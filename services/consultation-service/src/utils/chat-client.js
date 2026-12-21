@@ -92,12 +92,12 @@ class ChatClient {
   /**
    * Ends a chat session (transitions to COMPLETED).
    */
-  async endSession(consultationId, endStatus = 'COMPLETED', postMessageLimit = 5) {
+  async endSession(consultationId, endStatus = 'COMPLETED', postMessageLimit = 5, endedAt) {
     try {
       const response = await fetch(`${gatewayBaseUrl()}chat/session/end`, {
         method: 'POST',
         headers: internalHeaders(),
-        body: JSON.stringify({ consultationId, endStatus, postMessageLimit }),
+        body: JSON.stringify({ consultationId, endStatus, postMessageLimit, endedAt }),
       });
 
       if (!response.ok) {

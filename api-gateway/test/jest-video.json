@@ -1,0 +1,12 @@
+{
+  "rootDir": "..",
+  "testEnvironment": "node",
+  "testMatch": [
+    "<rootDir>/test/*.video.spec.js"
+  ],
+  "transform": {
+    "^.+\\.ts$": "ts-jest"
+  },
+  "restoreMocks": true,
+  "clearMocks": true
+}

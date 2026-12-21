@@ -267,7 +267,7 @@ const endConsultation = asyncHandler(async (req, res) => {
 
     // End chat session
     if (consultation?.id) {
-      chatClient.endSession(consultation.id);
+      chatClient.endSession(consultation.id, 'COMPLETED', 5, consultation.endedAt);
     }
 
     res.status(200).json({
@@ -290,7 +290,7 @@ const endByAppointment = asyncHandler(async (req, res) => {
 
     // End chat session
     if (consultation?.id) {
-      chatClient.endSession(consultation.id);
+      chatClient.endSession(consultation.id, 'COMPLETED', 5, consultation.endedAt);
     }
 
     emitToRoom(appointmentId, CONSULTATION_EVENTS.CALL_ENDED, { appointmentId, consultationId: consultation?.id, endedBy: who, reason });
@@ -580,6 +580,12 @@ const submitReview = asyncHandler(async (req, res) => {
     return res.status(409).json({ success: false, message: 'This consultation has already been reviewed.' });
   }
 
+  const reviewedAt = new Date();
+  const cutoff = new Date(reviewedAt.getTime() - 24 * 60 * 60 * 1000);
+  if (!consultation.endedAt || !(new Date(consultation.endedAt) > cutoff)) {
+    return res.status(410).json({ success: false, message: 'Feedback closes 24 hours after the consultation.' });
+  }
+
   const { rating, comment, isAnonymous } = req.body || {};
 
   // Validate rating if provided
@@ -590,15 +596,19 @@ const submitReview = asyncHandler(async (req, res) => {
     }
   }
 
-  const updated = await prisma.consultation.update({
-    where: { id: consultationId },
+  const result = await prisma.consultation.updateMany({
+    where: { id: consultationId, status: 'COMPLETED', reviewedAt: null, endedAt: { gt: cutoff } },
     data: {
       rating: rating !== undefined && rating !== null ? parseInt(rating, 10) : null,
       comment: comment ?? null,
       isAnonymous: isAnonymous ?? false,
-      reviewedAt: new Date(),
+      reviewedAt,
     }
   });
+  if (!result.count) {
+    return res.status(409).json({ success: false, message: 'Feedback is no longer available.' });
+  }
+  const updated = await prisma.consultation.findUnique({ where: { id: consultationId } });
 
   res.status(200).json({ success: true, data: updated });
 });

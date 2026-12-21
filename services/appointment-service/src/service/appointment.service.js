@@ -1,3 +1,4 @@
+const { checkInsuranceSlot } = require("../utils/insuranceEligibility");
 const prisma = require("../prisma/prisma");
 const slotService = require("./slot.service");
 const ApiError = require("../utils/ApiError");
@@ -244,6 +245,7 @@ class AppointmentService {
       throw ApiError.conflict("Slot is already booked");
     }
 
+    checkInsuranceSlot(slot, data.policySnapshot);
     const paymentMode = data.policySnapshot?.paymentMode;
     if (paymentMode === "PAY_LATER") {
       const msUntilStart = new Date(slot.startTime).getTime() - Date.now();
@@ -640,6 +642,7 @@ class AppointmentService {
       throw new Error("New slot not found");
     }
 
+    checkInsuranceSlot(newSlot, appointment.policySnapshot);
     if (newSlot.status !== "AVAILABLE") {
       throw new Error("New slot is not available");
     }
@@ -666,6 +669,7 @@ class AppointmentService {
           doctorId: appointment.doctorId,
           hospitalId: appointment.hospitalId,
           slotId: newSlotId,
+          ...(appointment.policySnapshot?.paymentMode === "INSURANCE" ? { policySnapshot: appointment.policySnapshot } : {}),
           status:
             appointment.paymentStatus === "PAID" ? "CONFIRMED" : "PENDING",
           paymentStatus: appointment.paymentStatus,

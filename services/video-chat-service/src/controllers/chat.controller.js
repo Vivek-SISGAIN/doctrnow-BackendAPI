@@ -197,8 +197,8 @@ const startSession = async (req, res, next) => {
  */
 const endSession = async (req, res, next) => {
     try {
-        const { consultationId, endStatus, postMessageLimit } = req.body;
-        const session = await sessionService.endChatSession(consultationId, endStatus, postMessageLimit);
+        const { consultationId, endStatus, postMessageLimit, endedAt } = req.body;
+        const session = await sessionService.endChatSession(consultationId, endStatus, postMessageLimit, endedAt);
         res.status(200).json({ success: true, data: session });
     } catch (err) {
         next(err);

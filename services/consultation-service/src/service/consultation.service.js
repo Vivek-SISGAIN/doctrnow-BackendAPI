@@ -315,6 +315,7 @@ class ConsultationService {
       throw new Error('Consultation not found');
     }
 
+    if (consultation.status === "COMPLETED") return { consultation, endedBy };
     const endedAt = new Date();
     const startedAt = consultation.startedAt || consultation.patientJoinedAt || consultation.createdAt;
     const duration = startedAt ? Math.floor((endedAt - new Date(startedAt)) / 1000) : 0;
@@ -349,6 +350,7 @@ class ConsultationService {
       throw new Error('Consultation not found');
     }
 
+    if (consultation.status === "COMPLETED") return consultation;
     if (!consultation.startedAt) {
       throw new Error('Consultation has not been started');
     }

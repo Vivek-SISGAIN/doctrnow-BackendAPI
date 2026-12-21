@@ -1,3 +1,7 @@
+const { insuranceEligibility } = require("../utils/insuranceEligibility");
+const slotService = require("../service/slot.service");
+const asyncHandler = require("../utils/asyncHandler");
+const ApiError = require("../utils/ApiError");
 const express = require("express");
 const router = express.Router();
 const {
@@ -116,6 +120,12 @@ router.get("/doctor/:doctorId", getSlotsByDoctor);
  *         description: Slot not found
  */
 router.get("/:id", getSlotById);
+
+router.get("/:id/insurance-eligibility", asyncHandler(async (req, res) => {
+  const slot = await slotService.findById(req.params.id);
+  if (!slot) throw ApiError.notFound("Slot not found");
+  res.set("Cache-Control", "no-store").json({ success: true, data: insuranceEligibility(slot.startTime) });
+}));
 
 /**
  * @swagger

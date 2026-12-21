@@ -1,4 +1,5 @@
 "use strict";
+const { MAX_MESSAGES, WINDOW_MS, remainingMessages } = require("./followUp");
 
 const Message = require("../models/message.model");
 const Conversation = require("../models/conversation.model");
@@ -43,6 +44,9 @@ const MAX_FILE_SIZE_BYTES        = 26_214_400; // 25 MB
 const checkSessionPermission = (session, senderRole) => {
     const { status } = session;
 
+    if (status === "COMPLETED" && !(remainingMessages(session) > 0)) {
+        return { allowed: false, requiresLimitCheck: false };
+    }
     if (BLOCKED_STATUSES.includes(status)) {
         return { allowed: false, requiresLimitCheck: false };
     }
@@ -77,7 +81,11 @@ const incrementPatientPostMessageCount = async (consultationId) => {
     const updated = await ConsultationChatSession.findOneAndUpdate(
         {
             consultationId,
-            status: { $in: PATIENT_LIMITED_STATUSES },
+            $or: [
+                { status: "DOCTOR_NO_SHOW" },
+                { status: "COMPLETED", endedAt: { $gt: new Date(Date.now() - WINDOW_MS) },
+                    patientPostMessageCount: { $lt: MAX_MESSAGES } }
+            ],
             $expr: { $lt: ["$patientPostMessageCount", "$postMessageLimit"] }
         },
         { $inc: { patientPostMessageCount: 1 } },
@@ -146,6 +154,9 @@ const sendMessage = async (input) => {
 
     // ── 3. Fetch session and check permissions ──────────────────────────
     const session = await sessionService.getSessionByConsultationId(consultationId);
+    if (String(session.conversationId) !== String(conversationId)) {
+        throw ApiError.forbidden("The conversation does not match the consultation");
+    }
     const { allowed, requiresLimitCheck } = checkSessionPermission(session, senderRole);
 
     if (!allowed) {
@@ -174,6 +185,13 @@ const sendMessage = async (input) => {
             clientMessageId: clientMessageId || undefined
         });
     } catch (error) {
+        // Return the reserved message when persistence fails or a retry was already stored.
+        if (updatedSessionAfterLimit) {
+            await ConsultationChatSession.updateOne(
+                { _id: session._id, patientPostMessageCount: { $gt: 0 } },
+                { $inc: { patientPostMessageCount: -1 } }
+            );
+        }
         if (error.code === DUPLICATE_KEY_ERROR_CODE && clientMessageId) {
             const existing = await Message.findOne({ conversationId, clientMessageId }).lean();
             if (existing) return existing;
@@ -204,12 +222,13 @@ const sendMessage = async (input) => {
     if (updatedSessionAfterLimit) {
         try {
             const io = getIO();
-            const remaining = Math.max(updatedSessionAfterLimit.postMessageLimit - updatedSessionAfterLimit.patientPostMessageCount, 0);
+            const remaining = remainingMessages(updatedSessionAfterLimit);
             io.to(conversationId.toString()).emit("session_updated", {
                 conversationId: conversationId.toString(),
                 consultationId: updatedSessionAfterLimit.consultationId,
                 sessionStatus: updatedSessionAfterLimit.status,
-                chatEnabled: true,
+                chatEnabled: remaining > 0,
+                endedAt: updatedSessionAfterLimit.endedAt,
                 messagingLimited: true,
                 remainingPatientMessages: remaining
             });
@@ -308,7 +327,7 @@ const getMessageHistory = async (input) => {
     // ── 7. Calculate remainingPatientMessages ───────────────────────────
     let remainingPatientMessages = null;
     if (PATIENT_LIMITED_STATUSES.includes(session.status)) {
-        remainingPatientMessages = Math.max(session.postMessageLimit - session.patientPostMessageCount, 0);
+        remainingPatientMessages = remainingMessages(session);
     }
 
     logger.info("Message history retrieved", {

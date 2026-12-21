@@ -1,3 +1,4 @@
+const { MAX_MESSAGES, remainingMessages } = require("./followUp");
 const ConsultationChatSession = require("../models/consultationSession.model");
 const conversationService = require("./conversation.service");
 const systemMessageService = require("./systemMessage.service");
@@ -215,7 +216,7 @@ const startChatSession = async (consultationId) => {
  * @param {number} [postMessageLimit=0] - max patient messages after session ends
  * @returns {Promise<Object|null>} updated session document (plain object), or null for missing cancelled sessions
  */
-const endChatSession = async (consultationId, endStatus, postMessageLimit = 0) => {
+const endChatSession = async (consultationId, endStatus, postMessageLimit = endStatus === "COMPLETED" ? MAX_MESSAGES : 0, completedAt) => {
     if (!VALID_END_STATUSES.includes(endStatus)) {
         throw ApiError.badRequest(
             `Invalid end status: ${endStatus}. Must be one of: ${VALID_END_STATUSES.join(", ")}`
@@ -252,7 +253,12 @@ const endChatSession = async (consultationId, endStatus, postMessageLimit = 0) =
     }
 
     // Determine effective post-message limit
-    let effectiveLimit = postMessageLimit;
+    const endedAt = completedAt ? new Date(completedAt) : new Date();
+    if (!Number.isFinite(endedAt.getTime()) || endedAt.getTime() > Date.now()) {
+        throw ApiError.badRequest("Invalid consultation completion time");
+    }
+    if (!Number.isInteger(postMessageLimit)) throw ApiError.badRequest("Invalid message limit");
+    let effectiveLimit = endStatus === "COMPLETED" ? Math.min(MAX_MESSAGES, postMessageLimit) : postMessageLimit;
 
     if (endStatus === "PATIENT_NO_SHOW") {
         effectiveLimit = 0;
@@ -267,7 +273,7 @@ const endChatSession = async (consultationId, endStatus, postMessageLimit = 0) =
         {
             $set: {
                 status: endStatus,
-                endedAt: new Date(),
+                endedAt,
                 postMessageLimit: effectiveLimit,
                 patientPostMessageCount: 0
             }
@@ -323,17 +329,14 @@ const endChatSession = async (consultationId, endStatus, postMessageLimit = 0) =
     try {
         const io = getIO();
         const remainingAfterEnd = PATIENT_LIMITED_STATUSES.includes(updated.status)
-            ? Math.max(updated.postMessageLimit - updated.patientPostMessageCount, 0)
+            ? remainingMessages(updated)
             : null;
         io.to(updated.conversationId.toString()).emit("session_updated", {
             conversationId: updated.conversationId.toString(),
             consultationId: updated.consultationId,
             sessionStatus: updated.status,
             // This event is broadcast to both doctor and patient clients.
-            // Doctor messaging must remain available post-consultation, so
-            // the frontend should interpret limits role-wise instead of
-            // treating this shared flag as patient-only.
-            chatEnabled: updated.status !== "CANCELLED",
+            chatEnabled: updated.status === "COMPLETED" ? remainingAfterEnd > 0 : updated.status !== "CANCELLED",
             messagingLimited: PATIENT_LIMITED_STATUSES.includes(updated.status),
             remainingPatientMessages: remainingAfterEnd,
             endedAt: updated.endedAt
@@ -415,10 +418,7 @@ const getSessionInfo = async ({ consultationId, requesterId, requesterRole }) =>
     let remainingPatientMessages = null;
 
     if (PATIENT_LIMITED_STATUSES.includes(session.status)) {
-        remainingPatientMessages = Math.max(
-            session.postMessageLimit - session.patientPostMessageCount,
-            0
-        );
+        remainingPatientMessages = remainingMessages(session);
     }
 
     // ── 4. messagingLimited (patient-only) ───────────────────────────────
@@ -434,7 +434,7 @@ const getSessionInfo = async ({ consultationId, requesterId, requesterRole }) =>
         chatEnabled = true;
     } else if (requesterRole === "DOCTOR") {
         // Doctor can only send post-consultation when status is COMPLETED
-        chatEnabled = session.status === "COMPLETED";
+        chatEnabled = session.status === "COMPLETED" && remainingPatientMessages > 0;
     } else if (requesterRole === "PATIENT") {
         // Patient can send only if in a limited status AND has remaining quota
         chatEnabled =
