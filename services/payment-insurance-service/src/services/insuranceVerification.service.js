@@ -230,6 +230,11 @@ async function initiateVerification(payload, authContext = {}) {
     err.statusCode = 400;
     throw err;
   }
+  if (!insurerName || !String(insurerName).trim()) {
+    const err = new Error('insurerName is required.');
+    err.statusCode = 400;
+    throw err;
+  }
   if (!emiratesId && !alternateIdReason) {
     const err = new Error('emiratesId (or alternateIdReason) is required.');
     err.statusCode = 400;

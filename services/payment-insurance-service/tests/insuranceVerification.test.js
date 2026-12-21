@@ -201,7 +201,7 @@ describe('Insurance Verification Service (Phase 1 & API Adapter)', () => {
             ...data,
           }),
         },
-        insuranceVerificationAuditLog: { create: async () => ({}) },
+        insuranceVerificationAuditLog: { create: async () => ({}), createMany: async () => ({ count: 2 }) },
       });
 
     axiosPatchStub = mock.method(axios, 'patch', async (url, body) => {
@@ -251,7 +251,7 @@ describe('Insurance Verification Service (Phase 1 & API Adapter)', () => {
             ...data,
           }),
         },
-        insuranceVerificationAuditLog: { create: async () => ({}) },
+        insuranceVerificationAuditLog: { create: async () => ({}), createMany: async () => ({ count: 2 }) },
       });
 
     axiosPatchStub = mock.method(axios, 'patch', async (url, body) => {
@@ -275,5 +275,119 @@ describe('Insurance Verification Service (Phase 1 & API Adapter)', () => {
     assert.equal(res.verification.verificationSource, 'PROVIDER_HIS');
     assert.equal(res.patientSummary.isConfirmedWithoutPayment, true);
     assert.ok(patchCalls.some((c) => c.url.includes('/payment-outcome') && c.body.outcome === 'PAID'));
+  });
+
+  it('accepts custom "Other" insurerName when hospital has no listed providers and routes to VERIFICATION_PENDING', async () => {
+    let createdData = null;
+
+    axiosGetStub = mock.method(axios, 'get', async (url) => {
+      if (url.includes('/patients/me')) {
+        return { data: { data: { id: 'profile-1', firstName: 'Nitin', lastName: 'Sisgain' } } };
+      }
+      if (url.includes('/doctors/')) {
+        return { data: { data: { fullName: 'Dr. Joe', primarySpecialization: 'Dermatology' } } };
+      }
+      return { data: { data: { officialName: 'General Hospital' } } };
+    });
+
+    axiosPostStub = mock.method(axios, 'post', async (url, body) => {
+      if (url.includes('/lock')) return { data: { success: true } };
+      if (url.includes('/api/appointments')) return { data: { data: { id: 'appt-custom-1' } } };
+      return { data: { success: true } };
+    });
+
+    prisma.$transaction = async (fn) =>
+      fn({
+        insuranceVerification: {
+          create: async ({ data }) => {
+            createdData = data;
+            return { id: 'ver-custom-1', ...data };
+          },
+          update: async ({ data }) => ({ id: 'ver-custom-1', ...createdData, ...data }),
+        },
+        insuranceVerificationAuditLog: { create: async () => ({}), createMany: async () => ({ count: 2 }) },
+      });
+
+    const res = await insuranceVerificationService.initiateVerification({
+      patientId: 'auth-1',
+      emiratesId: '784-1990-1234567-1',
+      hospitalId: 'h1',
+      doctorId: 'd1',
+      slotId: 's1',
+      consultationType: 'VIDEO',
+      insurerName: 'My Custom UAE Insurer',
+      memberCardId: 'CARD-CUSTOM-1',
+      patientConsentGiven: true,
+    });
+
+    assert.equal(res.verification.insurerName, 'My Custom UAE Insurer');
+    assert.equal(res.verification.status, 'VERIFICATION_PENDING');
+    assert.equal(res.verification.appointmentId, 'appt-custom-1');
+    assert.equal(res.patientSummary.canProceedToPayment, false);
+  });
+
+  it('rejects initiateVerification when custom "Other" insurerName is missing/empty', async () => {
+    await assert.rejects(
+      () =>
+        insuranceVerificationService.initiateVerification({
+          patientId: 'auth-1',
+          emiratesId: '784-1990-1234567-1',
+          hospitalId: 'h1',
+          doctorId: 'd1',
+          slotId: 's1',
+          consultationType: 'VIDEO',
+          insurerName: '',
+          memberCardId: 'CARD-CUSTOM-1',
+          patientConsentGiven: true,
+        }),
+      (err) => err.statusCode === 400 && /insurerName/i.test(err.message)
+    );
+  });
+
+  it('allows Hospital Admin to approve custom-insurer verification with patient co-pay', async () => {
+    prisma.insuranceVerification.findUnique = async () => ({
+      id: 'ver-custom-1',
+      appointmentId: 'appt-custom-1',
+      patientId: 'profile-1',
+      insurerName: 'My Custom UAE Insurer',
+      status: 'VERIFICATION_PENDING',
+      verificationSource: 'MANUAL_CONFIRMATION',
+    });
+
+    prisma.$transaction = async (fn) =>
+      fn({
+        insuranceVerification: {
+          update: async ({ data }) => ({
+            id: 'ver-custom-1',
+            appointmentId: 'appt-custom-1',
+            patientId: 'profile-1',
+            insurerName: 'My Custom UAE Insurer',
+            currency: 'aed',
+            ...data,
+          }),
+        },
+        insuranceVerificationAuditLog: { create: async () => ({}), createMany: async () => ({ count: 2 }) },
+      });
+
+    axiosPatchStub = mock.method(axios, 'patch', async () => ({ data: { success: true } }));
+    axiosPostStub = mock.method(axios, 'post', async () => ({ data: { success: true } }));
+
+    const res = await insuranceVerificationService.applyVerificationResult(
+      'ver-custom-1',
+      {
+        eligibilityResult: 'PASSED',
+        networkResult: 'PASSED',
+        telehealthCoverageResult: 'PASSED',
+        preAuthRequired: false,
+        patientShareAmount: 100,
+        coveredAmount: 400,
+      },
+      { userId: 'hosp-admin-1', role: 'HOSPITAL_ADMIN' }
+    );
+
+    assert.equal(res.verification.status, 'COVERED_NO_AUTH_REQUIRED');
+    assert.equal(res.patientSummary.canProceedToPayment, true);
+    assert.equal(res.patientSummary.patientShareAmount, 100);
+    assert.equal(res.patientSummary.coveredAmount, 400);
   });
 });
