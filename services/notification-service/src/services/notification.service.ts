@@ -1,6 +1,7 @@
 import axios from "axios";
 import { PrismaClient, Channel, Notification, Prisma } from "@prisma/client";
 import { QueueService } from "./queue.service";
+import { pushService } from "./push.service";
 import { emitToUser } from "../sockets";
 import { randomUUID } from "crypto";
 
@@ -62,10 +63,38 @@ export class NotificationService {
     //   emitToUser(notification.userId, 'notification:new', eventPayload);
     // }
 
-    await QueueService.publishMessage(
-      this.channelToRoutingKey(data.channel),
-      notification,
-    );
+    try {
+      await QueueService.publishMessage(
+        this.channelToRoutingKey(data.channel),
+        notification,
+      );
+    } catch (err) {
+      console.warn(
+        `[NotificationService] Queue publish failed for channel ${data.channel}:`,
+        err instanceof Error ? err.message : err,
+      );
+      if (data.channel === "PUSH") {
+        try {
+          const pushRes = await pushService.sendPushNotification(
+            notification.userId,
+            notification.title,
+            notification.body,
+            notification.payload,
+          );
+          if (pushRes && pushRes.successCount > 0) {
+            return await prisma.notification.update({
+              where: { id: notification.id },
+              data: { status: "SENT" },
+            });
+          }
+        } catch (pushErr) {
+          console.warn(
+            "[NotificationService] Direct PUSH fallback failed:",
+            pushErr instanceof Error ? pushErr.message : pushErr,
+          );
+        }
+      }
+    }
 
     return notification;
   }

@@ -8,20 +8,30 @@ datasource db {
 }
 
 model Prescription {
-  id             String                @id @default(uuid())
-  appointmentId  String?
-  consultationId String?
-  patientId      String
-  doctorId       String
-  rxId           String                @unique // Format: RX-YYYY-MMDD-XXX
-  diagnosis      String?
-  lifecycle      PrescriptionLifecycle @default(DRAFT)
-  signedAt       DateTime?
-  sentAt         DateTime?
-  viewedAt       DateTime?
-  s3Key          String?
-  createdAt      DateTime              @default(now())
-  updatedAt      DateTime              @updatedAt
+  id                   String                @id @default(uuid())
+  appointmentId        String?
+  consultationId       String?
+  patientId            String
+  doctorId             String
+  rxId                 String                @unique // Format: RX-YYYY-MMDD-XXX
+  diagnosis            String?
+  icd10Code            String?
+  secondaryDiagnoses   String[]              @default([])
+  clinicalNotes        String?
+  followUpDays         Int?
+  recommendedTests     String[]              @default([])
+  medicalCertificate   Json?
+  version              Int                   @default(1)
+  parentPrescriptionId String?
+  revisionReason       String?
+  isArchived           Boolean               @default(false)
+  lifecycle            PrescriptionLifecycle @default(DRAFT)
+  signedAt             DateTime?
+  sentAt               DateTime?
+  viewedAt             DateTime?
+  s3Key                String?
+  createdAt            DateTime              @default(now())
+  updatedAt            DateTime              @updatedAt
 
   medications         PrescriptionMedication[]
   precautions         PrescriptionPrecaution[]
@@ -33,21 +43,27 @@ model Prescription {
   @@index([consultationId])
   @@index([lifecycle])
   @@index([rxId])
+  @@index([parentPrescriptionId])
   @@map("prescriptions")
 }
 
 model PrescriptionMedication {
-  id             String   @id @default(uuid())
-  prescriptionId String
-  name           String
-  strength       String
-  dosage         String // e.g., "1", "1.5", "2"
-  frequency      String // e.g., "Once daily", "Twice daily"
-  duration       String // e.g., "30 days", "90 days"
-  isControlled   Boolean  @default(false)
-  type           String? // e.g., "Tablet", "Capsule", "Syrup"
-  instructions   String?
-  createdAt      DateTime @default(now())
+  id                      String   @id @default(uuid())
+  prescriptionId          String
+  medicationId            String?
+  name                    String
+  strength                String
+  dosage                  String // e.g., "1", "1.5", "2"
+  frequency               String // e.g., "Once daily", "Twice daily"
+  timing                  String? // e.g., "After food", "Before food", "With food", "Anytime"
+  duration                String // e.g., "30 days", "90 days"
+  totalQuantity           Int?
+  sortOrder               Int      @default(0)
+  interactionOverrideNote String?
+  isControlled            Boolean  @default(false)
+  type                    String? // e.g., "Tablet", "Capsule", "Syrup"
+  instructions            String?
+  createdAt               DateTime @default(now())
 
   prescription Prescription @relation(fields: [prescriptionId], references: [id], onDelete: Cascade)
 
@@ -161,4 +177,104 @@ enum LabReportPriority {
   ROUTINE
   URGENT
   STAT
+}
+
+model Medication {
+  id                 String   @id @default(uuid())
+  genericName        String
+  brandNames         String[] @default([])
+  manufacturer       String?
+  drugClass          String
+  indications        String[] @default([])
+  contraindications  String[] @default([])
+  sideEffects        String[] @default([])
+  standardDosages    String[] @default([])
+  formsAndStrengths  Json
+  interactingClasses String[] @default([])
+  isControlled       Boolean  @default(false)
+  isDiscontinued     Boolean  @default(false)
+  sourceVersion      String?
+  syncedAt           DateTime @default(now())
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  @@unique([genericName, drugClass])
+  @@index([genericName])
+  @@index([drugClass])
+  @@index([isDiscontinued])
+  @@map("medications")
+}
+
+model DoctorFavoriteMedication {
+  id           String   @id @default(uuid())
+  doctorId     String
+  medicationId String
+  createdAt    DateTime @default(now())
+
+  @@unique([doctorId, medicationId])
+  @@index([doctorId])
+  @@map("doctor_favorite_medications")
+}
+
+model PrescriptionTemplate {
+  id                  String   @id @default(uuid())
+  doctorId            String
+  name                String
+  diagnosis           String?
+  icd10Code           String?
+  medications         Json
+  precautions         String[] @default([])
+  dietRecommendations String[] @default([])
+  followUpDays        Int?
+  recommendedTests    String[] @default([])
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  @@index([doctorId])
+  @@map("prescription_templates")
+}
+
+model PrescriptionAuditLog {
+  id             String   @id @default(uuid())
+  prescriptionId String
+  rxId           String
+  actorId        String?
+  actorRole      String?
+  action         String
+  details        Json?
+  createdAt      DateTime @default(now())
+
+  @@index([prescriptionId])
+  @@index([rxId])
+  @@index([createdAt])
+  @@map("prescription_audit_logs")
+}
+
+model MedicationReminder {
+  id                       String    @id @default(uuid())
+  prescriptionId           String
+  prescriptionMedicationId String    @unique
+  patientId                String
+  rxId                     String
+  medicationName           String
+  strength                 String?
+  dosage                   String?
+  frequency                String
+  timing                   String?
+  duration                 String
+  reminderTimes            String[]  @default([])
+  startDate                DateTime  @default(now())
+  endDate                  DateTime
+  isActive                 Boolean   @default(true)
+  takenCount               Int       @default(0)
+  totalExpectedDoses       Int       @default(1)
+  lastSentAt               DateTime?
+  lastTakenAt              DateTime?
+  createdAt                DateTime  @default(now())
+  updatedAt                DateTime  @updatedAt
+
+  @@index([patientId])
+  @@index([prescriptionId])
+  @@index([isActive, endDate])
+  @@map("medication_reminders")
 }

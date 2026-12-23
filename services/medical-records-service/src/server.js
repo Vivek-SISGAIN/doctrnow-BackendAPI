@@ -2,6 +2,7 @@
 /* eslint-disable no-console */
 require('dotenv').config();
 const app = require('./app');
+const { startAdherenceReminderCron, stopAdherenceReminderCron } = require('./cron/adherence-reminder.cron');
 
 const PORT = process.env.PORT || 3004;
 const HOST = process.env.HOST || 'localhost';
@@ -13,11 +14,13 @@ const server = app.listen(PORT, () => {
   console.log(`📡 URL: http://${HOST}:${PORT}`);
   console.log(`📊 Health Check: http://${HOST}:${PORT}/health`);
   console.log('=================================');
+  startAdherenceReminderCron();
 });
 
 // Graceful shutdown
 process.on('SIGTERM', () => {
   console.log('SIGTERM signal received: closing HTTP server');
+  stopAdherenceReminderCron();
   server.close(() => {
     console.log('HTTP server closed');
   });

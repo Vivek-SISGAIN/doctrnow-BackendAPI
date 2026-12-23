@@ -27,6 +27,7 @@
  */
 
 const PDFDocument = require('pdfkit');
+const { generateQrMatrix } = require('../utils/qrMatrix');
 const https = require('https');
 
 // ─── Constants ────────────────────────────────────────────────────────────────
@@ -522,6 +523,30 @@ class PrescriptionPdfService {
       doc.font('Helvetica').fontSize(8).fillColor(C.slate500).text(doctor.hospital, MARGIN, extraY);
     }
 
+    // Center: Scannable Verification QR Code (FSD Section 5.4)
+    try {
+      const portalBase = (process.env.PATIENT_PORTAL_URL || 'https://patient-doctrnow.sisgain.com').replace(/\/+$/, '');
+      const qrPayload = `${portalBase}/verify-rx/${encodeURIComponent(prescription.rxId || '')}`;
+      const matrix = generateQrMatrix(qrPayload);
+      const qrSize = 54;
+      const qrX = MARGIN + CONTENT_W / 2 - qrSize / 2;
+      const qrY = footY;
+      const modSize = qrSize / matrix.length;
+      doc.rect(qrX - 3, qrY - 3, qrSize + 6, qrSize + 6).fill('#ffffff');
+      doc.fillColor(C.slate900);
+      for (let r = 0; r < matrix.length; r++) {
+        for (let c = 0; c < matrix[r].length; c++) {
+          if (matrix[r][c]) {
+            doc.rect(qrX + c * modSize, qrY + r * modSize, modSize, modSize).fill();
+          }
+        }
+      }
+      doc.font('Helvetica').fontSize(7).fillColor(C.slate500)
+        .text('Scan to Verify', qrX - 8, qrY + qrSize + 4, { width: qrSize + 16, align: 'center' });
+    } catch (qrErr) {
+      console.warn('[PrescriptionPdfService] QR render skipped:', qrErr.message);
+    }
+
     // Right: italic signature + underline + e-signed
     const sigText = doctor.signature || doctor.name;
     doc.font('Helvetica-Oblique').fontSize(22).fillColor(C.sky800)
@@ -540,6 +565,82 @@ class PrescriptionPdfService {
         { width: CONTENT_W, align: 'right' }
       );
   }
+
+  async generateMedicalCertificate(documentModel, certificate = {}) {
+    if (!_watermarkBuffer) {
+      await this.preFetchWatermark();
+    }
+
+    return new Promise((resolve, reject) => {
+      const doc = new PDFDocument({
+        size: 'A4',
+        margin: MARGIN,
+        info: { Title: `Medical Certificate ${documentModel.prescription?.rxId || ''}`, Author: 'DoctrNow' },
+      });
+      const chunks = [];
+      doc.on('data', (c) => chunks.push(c));
+      doc.on('end', () => resolve(Buffer.concat(chunks)));
+      doc.on('error', reject);
+
+      drawWatermark(doc, _watermarkBuffer);
+
+      const { facility = {}, doctor = {}, patient = {}, prescription = {} } = documentModel;
+      let y = MARGIN;
+
+      doc.font('Helvetica-Bold').fontSize(18).fillColor(C.sky800)
+        .text(facility.name || 'DoctorNow Teleconsultation', MARGIN, y, { align: 'center', width: CONTENT_W });
+      y = doc.y + 4;
+      doc.font('Helvetica-Bold').fontSize(14).fillColor(C.slate900)
+        .text('MEDICAL CERTIFICATE', MARGIN, y, { align: 'center', width: CONTENT_W });
+      y = doc.y + 12;
+      doc.moveTo(MARGIN, y).lineTo(MARGIN + CONTENT_W, y).strokeColor(C.sky700).lineWidth(1.5).stroke();
+      y += 20;
+
+      doc.font('Helvetica').fontSize(11).fillColor(C.slate700)
+        .text(`Date Issued: ${formatDateTime(new Date())}`, MARGIN, y);
+      y = doc.y + 6;
+      doc.text(`Reference Rx: ${rv(prescription.rxId)}`, MARGIN, y);
+      y = doc.y + 18;
+
+      doc.font('Helvetica-Bold').fontSize(11).fillColor(C.slate900)
+        .text('To Whom It May Concern,', MARGIN, y);
+      y = doc.y + 12;
+
+      const restDays = certificate.restDays || 1;
+      const fitDate = certificate.fitToResumeDate ? formatDateTime(certificate.fitToResumeDate) : 'As advised';
+      doc.font('Helvetica').fontSize(11).fillColor(C.slate700).text(
+        `This is to certify that ${rv(patient.name)} (Emirates ID: ${rv(patient.emiratesId)}) was evaluated via teleconsultation on ${formatDateTime(prescription.createdAt || new Date())} for ${rv(prescription.diagnosis)}.`,
+        MARGIN,
+        y,
+        { width: CONTENT_W, lineGap: 4 }
+      );
+      y = doc.y + 14;
+
+      doc.text(
+        `Based on the clinical assessment, the patient is advised rest for ${restDays} day(s) and is expected to be fit to resume duties on: ${fitDate}.`,
+        MARGIN,
+        y,
+        { width: CONTENT_W, lineGap: 4 }
+      );
+      y = doc.y + 12;
+
+      if (certificate.notes) {
+        doc.font('Helvetica-Bold').text('Additional Clinical Remarks:', MARGIN, y);
+        y = doc.y + 4;
+        doc.font('Helvetica').text(certificate.notes, MARGIN, y, { width: CONTENT_W });
+        y = doc.y + 20;
+      }
+
+      y = Math.max(y + 30, PAGE_H - 160);
+      doc.moveTo(MARGIN, y).lineTo(MARGIN + CONTENT_W, y).strokeColor(C.slate200).lineWidth(1).stroke();
+      y += 14;
+      doc.font('Helvetica-Bold').fontSize(12).fillColor(C.slate900).text(rv(doctor.name), MARGIN, y);
+      doc.font('Helvetica').fontSize(9).fillColor(C.slate500)
+        .text(`${rv(doctor.specialty)} | License: ${rv(doctor.license)}`, MARGIN, y + 16);
+
+      doc.end();
+    });
+  }
 }
 
 // ─── Medication card helper (module-level so it can be used without `this`) ──
@@ -550,27 +651,25 @@ function _drawMedCard(doc, med, x, y, w, h, idx) {
 
   card(doc, x, y, w, h, bgFill, bgStroke);
 
-  // Numbered circle (sky-100 background, sky-800 text)
   doc.circle(x + 22, y + h / 2, 14).fillAndStroke(C.sky100, C.sky200);
   doc.font('Helvetica-Bold').fontSize(10).fillColor(C.sky800)
     .text(String(idx), x + 22 - 5, y + h / 2 - 6, { width: 10, align: 'center' });
 
-  // Med name + strength
   const nameX = x + 44;
   const nameW = w - 54;
 
-  let nameStr = `${med.name}${med.strength ? ' ' + med.strength : ''}`.trim();
+  const nameStr = `${med.name}${med.strength ? ' ' + med.strength : ''}`.trim();
   doc.font('Helvetica-Bold').fontSize(10).fillColor(C.slate900)
     .text(nameStr, nameX, y + 10, { width: nameW, lineBreak: false });
 
-  // Controlled badge (amber pill)
   if (isControlled) {
     const badgeX = nameX + doc.widthOfString(nameStr, { fontSize: 10 }) + 6;
     pill(doc, badgeX, y + 9, '🔒 Controlled', C.amber50, C.amber200, C.amber700);
   }
 
-  // Dosage / frequency / duration
-  const detail = `${rv(med.dosage)} tablet(s) • ${rv(med.frequency)} • ${rv(med.duration)}`;
+  const timingPart = med.timing ? ` • ${med.timing}` : '';
+  const qtyPart = med.totalQuantity ? ` • Qty: ${med.totalQuantity}` : '';
+  const detail = `${rv(med.dosage)} • ${rv(med.frequency)}${timingPart} • ${rv(med.duration)}${qtyPart}`;
   doc.font('Helvetica').fontSize(9).fillColor(C.slate600)
     .text(detail, nameX, y + 26, { width: nameW });
 

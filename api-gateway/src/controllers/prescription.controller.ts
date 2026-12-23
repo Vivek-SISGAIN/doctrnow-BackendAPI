@@ -1,6 +1,7 @@
 import {
   Controller,
   All,
+  Get,
   Req,
   Res,
   HttpStatus,
@@ -10,6 +11,7 @@ import { ApiTags, ApiBearerAuth } from '@nestjs/swagger';
 import { Request, Response } from 'express';
 import { HttpProxyService } from '../http-proxy/http-proxy.service';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
+import { Public } from '../common/decorators/public.decorator';
 
 /**
  * Prescription Controller
@@ -23,6 +25,12 @@ import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 @UseGuards(JwtAuthGuard)
 export class PrescriptionController {
   constructor(private readonly httpProxyService: HttpProxyService) {}
+
+  @Public()
+  @Get('verify/:rxId')
+  async verifyPublic(@Req() req: Request, @Res() res: Response): Promise<void> {
+    return this.proxyRequest(req, res);
+  }
 
   @All()
   async proxyBase(@Req() req: Request, @Res() res: Response): Promise<void> {
@@ -38,6 +46,8 @@ export class PrescriptionController {
     const path = `/api/prescriptions${suffix}`;
     const user = (req as any).user;
 
+    const isBinaryPdf = suffix.endsWith('/medical-certificate');
+
     try {
       const response = await this.httpProxyService.proxyRequest('MEDICAL_RECORDS', {
         method: req.method,
@@ -49,7 +59,27 @@ export class PrescriptionController {
         userId: user?.userId,
         role: user?.role,
         tenantId: user?.tenantId,
+        ...(isBinaryPdf && { responseType: 'arraybuffer' }),
       });
+
+      if (isBinaryPdf) {
+        const contentType = String(response.headers?.['content-type'] || '');
+        if (contentType.includes('application/pdf')) {
+          res.setHeader('Content-Type', 'application/pdf');
+          if (response.headers?.['content-disposition']) {
+            res.setHeader('Content-Disposition', response.headers['content-disposition']);
+          }
+          res.status(response.status).send(Buffer.from(response.data));
+          return;
+        }
+        const text = Buffer.from(response.data).toString('utf8');
+        try {
+          res.status(response.status).json(JSON.parse(text));
+        } catch {
+          res.status(response.status).send(text);
+        }
+        return;
+      }
 
       res.status(response.status).json(response.data);
     } catch (error: any) {

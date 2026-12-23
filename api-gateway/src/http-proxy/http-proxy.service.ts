@@ -15,6 +15,7 @@ export interface ProxyRequest {
   tenantId?: string;
   hospitalId?: string;
   timeout?: number;
+  responseType?: AxiosRequestConfig['responseType'];
 }
 
 @Injectable()
@@ -59,6 +60,7 @@ export class HttpProxyService {
       },
       params: request.query,
       data: request.body,
+      ...(request.responseType && { responseType: request.responseType }),
       timeout: request.timeout || this.configService.get<number>('HTTP_TIMEOUT', 30000),
       maxRedirects: this.configService.get<number>('HTTP_MAX_REDIRECTS', 5),
       validateStatus: (status) => status < 500, // Don't throw on 4xx

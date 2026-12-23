@@ -13,11 +13,31 @@ const {
   markPrescriptionAsViewed,
   deletePrescription,
   getPrescriptionPdfUrl,
-  getPrescriptionsBulkByAppointments
+  getPrescriptionsBulkByAppointments,
+  searchMedications,
+  getMedicationFilterOptions,
+  checkMedicationSafety,
+  importMedications,
+  getFavoriteMedications,
+  toggleFavoriteMedication,
+  revisePrescription,
+  emailPrescriptionToPharmacy,
+  getMedicalCertificatePdf,
+  listTemplates,
+  createTemplate,
+  deleteTemplate,
+  getDoctorPrescriptionAnalytics,
+  getPrescriptionAuditLogs,
+  verifyPrescriptionByRxId,
+  getPrescriptionAdherence,
+  toggleAdherenceReminder,
+  markAdherenceDoseTaken,
 } = require('../controllers/prescription.controller');
 const {
   createPrescriptionSchema,
-  updatePrescriptionSchema
+  updatePrescriptionSchema,
+  revisePrescriptionSchema,
+  emailPharmacySchema,
 } = require('../validations/prescription.validation');
 const validate = require('../middleware/validation');
 
@@ -131,6 +151,21 @@ router.get('/patient/:patientId', getPrescriptionsByPatient);
  *       200:
  *         description: { success, data: { count } }
  */
+// Medication Master, Safety Check, Templates & Analytics (before /:id)
+router.get('/medications/search', searchMedications);
+router.get('/medications/filters', getMedicationFilterOptions);
+router.get('/verify/:rxId', verifyPrescriptionByRxId);
+router.get('/medications/favorites', getFavoriteMedications);
+router.post('/medications/favorites/:medicationId', toggleFavoriteMedication);
+router.post('/medications/check-safety', checkMedicationSafety);
+router.post('/medications/import', importMedications);
+
+router.get('/templates', listTemplates);
+router.post('/templates', createTemplate);
+router.delete('/templates/:templateId', deleteTemplate);
+
+router.get('/doctor/:doctorId/analytics', getDoctorPrescriptionAnalytics);
+
 router.get('/doctor/:doctorId/count', getPrescriptionCountByDoctor);
 
 /**
@@ -340,5 +375,12 @@ router.delete('/:id', deletePrescription);
  *         description: Prescription PDF not found or not generated
  */
 router.get('/:id/pdf', getPrescriptionPdfUrl);
+router.get('/:id/audit-logs', getPrescriptionAuditLogs);
+router.get('/:id/adherence', getPrescriptionAdherence);
+router.post('/adherence/:reminderId/toggle', toggleAdherenceReminder);
+router.post('/adherence/:reminderId/taken', markAdherenceDoseTaken);
+router.get('/:id/medical-certificate', getMedicalCertificatePdf);
+router.post('/:id/revise', validate(revisePrescriptionSchema), revisePrescription);
+router.post('/:id/email-pharmacy', validate(emailPharmacySchema), emailPrescriptionToPharmacy);
 
 module.exports = router;

@@ -1,4 +1,6 @@
 const prescriptionService = require('../service/prescription.service');
+const medicationService = require('../service/medication.service');
+const adherenceService = require('../service/adherence.service');
 const s3Service = require('../service/s3.service');
 const ApiError = require('../utils/ApiError');
 const asyncHandler = require('../utils/asyncHandler');
@@ -306,6 +308,14 @@ const getPrescriptionPdfUrl = asyncHandler(async (req, res) => {
   const url = await s3Service.getPresignedUrl(prescription.s3Key, action);
   console.log(`[PrescriptionController] Successfully returned ${action} URL for Rx ${id}`);
 
+  await prescriptionService.logAuditEvent({
+    prescriptionId: prescription.id,
+    rxId: prescription.rxId,
+    actorId: req.headers['x-user-id'] || null,
+    actorRole: req.headers['x-user-role'] || null,
+    action: action === 'download' ? 'PDF_DOWNLOAD' : 'PDF_VIEW',
+  });
+
   res.status(200).json({
     success: true,
     data: {
@@ -329,6 +339,196 @@ const getPrescriptionsBulkByAppointments = asyncHandler(async (req, res) => {
   });
 });
 
+const searchMedications = asyncHandler(async (req, res) => {
+  const {
+    q,
+    drugClass,
+    indication,
+    form,
+    brandOrGeneric,
+    limit,
+    includeDiscontinued,
+    paginated,
+    page,
+    status,
+    controlled,
+    sourceVersion,
+  } = req.query;
+  const doctorId = req.headers['x-user-id'] || req.query.doctorId;
+
+  if (paginated === 'true') {
+    const result = await medicationService.searchPaginated({
+      q,
+      drugClass,
+      form,
+      status,
+      controlled,
+      sourceVersion,
+      page,
+      limit,
+    });
+    return res.status(200).json({
+      success: true,
+      data: result.items,
+      pagination: result.pagination,
+      stats: result.stats,
+    });
+  }
+
+  const results = await medicationService.search({
+    q,
+    drugClass,
+    indication,
+    form,
+    brandOrGeneric,
+    doctorId,
+    includeDiscontinued: includeDiscontinued === 'true',
+    limit,
+  });
+  res.status(200).json({ success: true, data: results });
+});
+
+const getMedicationFilterOptions = asyncHandler(async (req, res) => {
+  const includeDiscontinued = req.query.includeDiscontinued === 'true';
+  const data = await medicationService.getFilterOptions({ includeDiscontinued });
+  res.status(200).json({ success: true, data });
+});
+
+const checkMedicationSafety = asyncHandler(async (req, res) => {
+  const { medications, allergies, currentMedications, chronicConditions } = req.body || {};
+  const result = await medicationService.checkSafety({
+    medications,
+    allergies,
+    currentMedications,
+    chronicConditions,
+  });
+  res.status(200).json({ success: true, data: result });
+});
+
+const importMedications = asyncHandler(async (req, res) => {
+  const { medications, sourceVersion } = req.body || {};
+  if (!Array.isArray(medications) || medications.length === 0) {
+    throw ApiError.badRequest('medications array is required');
+  }
+  const result = await medicationService.importMedications(medications, sourceVersion);
+  res.status(201).json({ success: true, data: result });
+});
+
+const getFavoriteMedications = asyncHandler(async (req, res) => {
+  const doctorId = req.headers['x-user-id'] || req.query.doctorId;
+  if (!doctorId) throw ApiError.badRequest('doctorId is required');
+  const results = await medicationService.getFavorites(doctorId);
+  res.status(200).json({ success: true, data: results });
+});
+
+const toggleFavoriteMedication = asyncHandler(async (req, res) => {
+  const doctorId = req.headers['x-user-id'] || req.body?.doctorId;
+  const { medicationId } = req.params;
+  if (!doctorId) throw ApiError.badRequest('doctorId is required');
+  const result = await medicationService.toggleFavorite(doctorId, medicationId);
+  res.status(200).json({ success: true, data: result });
+});
+
+const revisePrescription = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  const actorDoctorId = req.headers['x-user-id'] || req.body?.doctorId;
+  try {
+    const revised = await prescriptionService.revise(id, req.body, actorDoctorId);
+    res.status(201).json({
+      success: true,
+      message: 'Prescription revised successfully',
+      data: revised,
+    });
+  } catch (error) {
+    throw ApiError.badRequest(error.message);
+  }
+});
+
+const emailPrescriptionToPharmacy = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  try {
+    const result = await prescriptionService.emailToPharmacy(id, req.body);
+    res.status(200).json({
+      success: true,
+      message: `Prescription emailed to ${req.body.recipientEmail}`,
+      data: result,
+    });
+  } catch (error) {
+    throw ApiError.badRequest(error.message);
+  }
+});
+
+const getMedicalCertificatePdf = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  try {
+    const { buffer, rxId } = await prescriptionService.generateMedicalCertificatePdf(id);
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `inline; filename="Medical-Certificate-${rxId}.pdf"`);
+    res.status(200).send(buffer);
+  } catch (error) {
+    throw ApiError.badRequest(error.message);
+  }
+});
+
+const listTemplates = asyncHandler(async (req, res) => {
+  const doctorId = req.headers['x-user-id'] || req.query.doctorId;
+  if (!doctorId) throw ApiError.badRequest('doctorId is required');
+  const templates = await prescriptionService.listTemplates(doctorId);
+  res.status(200).json({ success: true, data: templates });
+});
+
+const createTemplate = asyncHandler(async (req, res) => {
+  const doctorId = req.headers['x-user-id'] || req.body?.doctorId;
+  if (!doctorId || !req.body?.name) throw ApiError.badRequest('doctorId and template name are required');
+  const template = await prescriptionService.createTemplate(doctorId, req.body);
+  res.status(201).json({ success: true, data: template });
+});
+
+const deleteTemplate = asyncHandler(async (req, res) => {
+  const doctorId = req.headers['x-user-id'] || req.query.doctorId;
+  const { templateId } = req.params;
+  if (!doctorId) throw ApiError.badRequest('doctorId is required');
+  await prescriptionService.deleteTemplate(doctorId, templateId);
+  res.status(200).json({ success: true, message: 'Template deleted' });
+});
+
+const getDoctorPrescriptionAnalytics = asyncHandler(async (req, res) => {
+  const { doctorId } = req.params;
+  const analytics = await prescriptionService.getDoctorAnalytics(doctorId);
+  res.status(200).json({ success: true, data: analytics });
+});
+
+const getPrescriptionAuditLogs = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  const logs = await prescriptionService.getAuditLogs(id);
+  res.status(200).json({ success: true, data: logs });
+});
+
+const verifyPrescriptionByRxId = asyncHandler(async (req, res) => {
+  const { rxId } = req.params;
+  const result = await prescriptionService.verifyByRxId(rxId);
+  res.status(200).json({ success: true, data: result });
+});
+
+const getPrescriptionAdherence = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  const reminders = await adherenceService.getRemindersForPrescription(id);
+  res.status(200).json({ success: true, data: reminders });
+});
+
+const toggleAdherenceReminder = asyncHandler(async (req, res) => {
+  const { reminderId } = req.params;
+  const { isActive, reminderTimes } = req.body || {};
+  const updated = await adherenceService.toggleReminder(reminderId, { isActive, reminderTimes });
+  res.status(200).json({ success: true, data: updated });
+});
+
+const markAdherenceDoseTaken = asyncHandler(async (req, res) => {
+  const { reminderId } = req.params;
+  const updated = await adherenceService.markDoseTaken(reminderId);
+  res.status(200).json({ success: true, data: updated });
+});
+
 module.exports = {
   createPrescription,
   getPrescriptionById,
@@ -342,5 +542,23 @@ module.exports = {
   markPrescriptionAsViewed,
   deletePrescription,
   getPrescriptionPdfUrl,
-  getPrescriptionsBulkByAppointments
+  getPrescriptionsBulkByAppointments,
+  searchMedications,
+  getMedicationFilterOptions,
+  checkMedicationSafety,
+  importMedications,
+  getFavoriteMedications,
+  toggleFavoriteMedication,
+  revisePrescription,
+  emailPrescriptionToPharmacy,
+  getMedicalCertificatePdf,
+  listTemplates,
+  createTemplate,
+  deleteTemplate,
+  getDoctorPrescriptionAnalytics,
+  getPrescriptionAuditLogs,
+  verifyPrescriptionByRxId,
+  getPrescriptionAdherence,
+  toggleAdherenceReminder,
+  markAdherenceDoseTaken,
 };
