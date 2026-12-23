@@ -13,6 +13,23 @@ const env = {
 
 const SLA_HOURS = 4;
 
+// Unresolved verifications that the hospital can still act on.
+const PENDING_STATUSES = [
+  'INSURANCE_DETAILS_RECEIVED',
+  'VERIFICATION_PENDING',
+  'ELIGIBLE_COVERAGE_PENDING',
+  'AUTHORIZATION_PENDING',
+  'RECHECK_REQUIRED',
+];
+
+// Pending statuses whose slaDueAt belongs to the current review cycle.
+// RECHECK_REQUIRED is excluded: requestRecheck leaves the previous cycle's deadline in place.
+const SLA_BOUND_STATUSES = [
+  'VERIFICATION_PENDING',
+  'ELIGIBLE_COVERAGE_PENDING',
+  'AUTHORIZATION_PENDING',
+];
+
 const GENERAL_DISCLAIMER =
   'Insurance eligibility and benefit information is subject to the applicable policy, network, payer/TPA rules and provider verification. Eligibility does not by itself guarantee final claim reimbursement.';
 
@@ -423,6 +440,13 @@ async function applyVerificationResult(verificationId, result, actor) {
     throw err;
   }
 
+  // Terminal verifications have already moved the appointment; never decide them again.
+  const closed = () => Object.assign(
+    new Error('This verification is no longer pending. Refresh to see its current status.'),
+    { statusCode: 409 }
+  );
+  if (!PENDING_STATUSES.includes(existing.status)) throw closed();
+
   const newStatus = resolveAndValidateStatus(result);
   const isApprovedState = ['COVERED_NO_AUTH_REQUIRED', 'APPROVED'].includes(newStatus);
   const isDeniedState = ['NOT_ELIGIBLE', 'OUT_OF_NETWORK_NOT_COVERED', 'REJECTED'].includes(newStatus);
@@ -438,7 +462,8 @@ async function applyVerificationResult(verificationId, result, actor) {
 
   const updated = await prisma.$transaction(async (tx) => {
     const record = await tx.insuranceVerification.update({
-      where: { id: verificationId },
+      // Matching the status just read stops two decisions both succeeding.
+      where: { id: verificationId, status: existing.status },
       data: {
         status: newStatus,
         verificationSource,
@@ -460,6 +485,8 @@ async function applyVerificationResult(verificationId, result, actor) {
         externalReferenceId: result.externalReferenceId ?? existing.externalReferenceId,
         rawExternalPayload: result.rawExternalPayload ?? existing.rawExternalPayload,
       },
+    }).catch((err) => {
+      throw err.code === 'P2025' ? closed() : err;
     });
 
     await tx.insuranceVerificationAuditLog.create({
@@ -617,9 +644,17 @@ async function resubmitDetails(verificationId, updates, patientId) {
   return { verification: updated, patientSummary: buildPatientSummary(updated) };
 }
 
-async function listForHospital(hospitalId, { status, page = 1, limit = 20 } = {}) {
+async function listForHospital(
+  hospitalId,
+  { status, page = 1, limit = 20, createdAtFrom, createdAtBefore } = {}
+) {
   const where = { hospitalId };
   if (status) where.status = status;
+  if (createdAtFrom || createdAtBefore) {
+    where.createdAt = {};
+    if (createdAtFrom) where.createdAt.gte = createdAtFrom;
+    if (createdAtBefore) where.createdAt.lt = createdAtBefore;
+  }
 
   const skip = (Number(page) - 1) * Number(limit);
   const [items, total] = await Promise.all([
@@ -657,6 +692,63 @@ async function listForHospital(hospitalId, { status, page = 1, limit = 20 } = {}
     })),
     pagination: { page: Number(page), limit: Number(limit), total },
   };
+}
+
+/**
+ * Dashboard counts for one hospital, across all creation dates.
+ * pendingCount: unresolved verifications. urgentCount: those past their SLA deadline.
+ */
+async function getHospitalSummary(hospitalId, now = new Date()) {
+  // Prisma drops undefined filters, which would count every hospital.
+  if (!hospitalId) throw new Error('hospitalId is required.');
+
+  const [pendingCount, urgentCount] = await Promise.all([
+    prisma.insuranceVerification.count({
+      where: { hospitalId, status: { in: PENDING_STATUSES } },
+    }),
+    prisma.insuranceVerification.count({
+      where: { hospitalId, status: { in: SLA_BOUND_STATUSES }, slaDueAt: { lt: now } },
+    }),
+  ]);
+
+  return { pendingCount, urgentCount };
+}
+
+const QUEUE_FIELDS = {
+  id: true,
+  patientName: true,
+  insurerName: true,
+  status: true,
+  createdAt: true,
+  slaDueAt: true,
+  requestedStartTime: true,
+};
+
+/** The hospital's most pressing pending verifications, for the dashboard. */
+async function getHospitalQueue(hospitalId, limit) {
+  // Prisma drops undefined filters, which would read every hospital.
+  if (!hospitalId) throw new Error('hospitalId is required.');
+
+  const find = (statuses, orderBy, take) =>
+    prisma.insuranceVerification.findMany({
+      where: { hospitalId, status: { in: statuses } },
+      orderBy,
+      take,
+      select: QUEUE_FIELDS,
+    });
+
+  // Deadline requests first, so overdue ones lead.
+  const due = await find(SLA_BOUND_STATUSES, [{ slaDueAt: 'asc' }, { id: 'asc' }], limit);
+  const rest = due.length < limit
+    ? await find(
+        PENDING_STATUSES.filter((status) => !SLA_BOUND_STATUSES.includes(status)),
+        [{ createdAt: 'asc' }, { id: 'asc' }],
+        limit - due.length
+      )
+    : [];
+
+  // RECHECK_REQUIRED keeps an old deadline; don't send it.
+  return [...due, ...rest.map((item) => ({ ...item, slaDueAt: null }))];
 }
 
 async function listForPatient(patientId, { status, page = 1, limit = 50 } = {}) {
@@ -767,6 +859,8 @@ module.exports = {
   requestRecheckByAppointmentId,
   resubmitDetails,
   listForHospital,
+  getHospitalQueue,
+  getHospitalSummary,
   listForPatient,
   listForAdmin,
   getById,

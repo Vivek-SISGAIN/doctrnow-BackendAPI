@@ -14,7 +14,8 @@ const {
   getDocByHospitalId,
   assignDoctorToHospital,
   removeDoctorFromHospital,
-  updateDoctorProfileImage
+  updateDoctorProfileImage,
+  getDoctorSummary
 } = require('../controllers/doctor.controller');
 const { profileImageUpload } = require('../middleware/upload.middleware');
 const { createDoctorSchema } = require('../validations/doctor.validation');
@@ -54,6 +55,9 @@ const validate = require('../middleware/validation');
  *                     $ref: '#/components/schemas/Doctor'
  */
 router.get('/search/specialization', searchDoctorsBySpecialization);
+
+// Must be before /:id to avoid matching "summary" as an id.
+router.get('/summary', getDoctorSummary);
 
 /**
  * @swagger

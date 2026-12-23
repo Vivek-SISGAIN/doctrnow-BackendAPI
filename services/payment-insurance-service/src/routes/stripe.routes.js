@@ -52,6 +52,10 @@ const {
   listHospitalTransactions,
   getHospitalTransactionById,
   getHospitalStats,
+  getHospitalRevenueSummary,
+  getHospitalRevenueMovements,
+  getHospitalRevenueTrends,
+  getHospitalRecentActivity,
   listHospitalRefunds,
 } = require('../controllers/hospitalPayment.controller');
 
@@ -200,6 +204,10 @@ router.get('/patient/refunds', express.json(), asyncHandler(listPatientRefunds))
 router.get('/hospital/transactions', express.json(), asyncHandler(listHospitalTransactions));
 router.get('/hospital/transactions/:id', express.json(), asyncHandler(getHospitalTransactionById));
 router.get('/hospital/stats', express.json(), asyncHandler(getHospitalStats));
+router.get('/hospital/revenue-summary', express.json(), asyncHandler(getHospitalRevenueSummary));
+router.get('/hospital/revenue-summary/movements', express.json(), asyncHandler(getHospitalRevenueMovements));
+router.get('/hospital/revenue-trends', express.json(), asyncHandler(getHospitalRevenueTrends));
+router.get('/hospital/recent-activity', express.json(), asyncHandler(getHospitalRecentActivity));
 router.get('/hospital/refunds', express.json(), asyncHandler(listHospitalRefunds));
 
 // ─── Super Admin Payment APIs ──────────────────────────────────────────────

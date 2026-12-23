@@ -1,8 +1,13 @@
 const appointmentService = require("../service/appointment.service");
+const { getHospitalSummary, getHospitalTrends } = require("../service/hospitalSummary.service");
+const { getPatientSummary } = require("../service/patientSummary.service");
 const ApiError = require("../utils/ApiError");
 const asyncHandler = require("../utils/asyncHandler");
 const { publishAuditEvent, extractActor } = require("../utils/auditPublisher");
 const axios = require("axios");
+const { requireHospitalModule } = require("../utils/requireHospitalModule");
+
+const { buildAppointmentCsv } = require("../service/appointmentExport.service");
 
 const baseUrl = process.env.BASE_URL;
 const INTERNAL_SECRET = process.env.INTERNAL_SECRET || '';
@@ -30,6 +35,39 @@ async function fetchProfilesBulk(ids, bulkUrl, authHeader, entityName, search) {
     );
     return {};
   }
+}
+
+const getPatientFullName = (profile) =>
+  `${profile.firstName || ""} ${profile.lastName || ""}`.trim().toLowerCase();
+
+async function loadAppointmentProfiles(ids, entity, authorization) {
+  try {
+    const response = await axios.post(
+      `${baseUrl}profiles/${entity}/bulk`,
+      { ids },
+      { headers: { Authorization: authorization }, timeout: 5000 },
+    );
+    return response.data?.data ?? {};
+  } catch {
+    throw new ApiError(502, "Could not load appointment profiles. Try again.");
+  }
+}
+
+async function applyPatientNameFilter(filters, patientName, authorization) {
+  const search = patientName?.trim().toLowerCase();
+  if (!search) return filters;
+
+  const patientIds = await appointmentService.findMatchingPatientIds(filters);
+  const matches = [];
+  const batchSize = 100;
+  for (let offset = 0; offset < patientIds.length; offset += batchSize) {
+    const ids = patientIds.slice(offset, offset + batchSize);
+    const profiles = await loadAppointmentProfiles(ids, "patients", authorization);
+    for (const id of ids) {
+      if (profiles[id] && getPatientFullName(profiles[id]).includes(search)) matches.push(id);
+    }
+  }
+  return { ...filters, patientId: matches };
 }
 
 // const getAllAppointments = asyncHandler(async (req, res) => {
@@ -141,12 +179,22 @@ const getAllAppointments = asyncHandler(async (req, res) => {
     startDate,
     endDate,
     specialty,
+    excludeRescheduled,
     page = 1,
     limit = 20,
   } = req.query;
 
   let finalDoctorId = doctorId;
   const authHeader = req.headers.authorization;
+  const { patientName } = req.query;
+  if (patientName !== undefined && (typeof patientName !== "string" || patientName.length > 128)) {
+    throw ApiError.badRequest("Patient name search must be a string of at most 128 characters.");
+  }
+
+  const scopedHospitalId = patientName?.trim()
+    ? await requireHospitalModule(req, res, "consultations")
+    : hospitalId;
+  if (patientName?.trim() && !scopedHospitalId) return;
 
   if (specialty) {
     try {
@@ -193,13 +241,14 @@ const getAllAppointments = asyncHandler(async (req, res) => {
   const filters = {
     patientId: finalPatientId,
     doctorId: finalDoctorId,
-    hospitalId,
+    hospitalId: scopedHospitalId,
     search,
     status,
     paymentStatus,
     consultationType,
     startDate,
     endDate,
+    excludeRescheduled,
   };
 
   const pagination = {
@@ -207,7 +256,8 @@ const getAllAppointments = asyncHandler(async (req, res) => {
     limit: parseInt(limit, 10),
   };
 
-  const result = await appointmentService.findAll(filters, pagination);
+  const appliedFilters = await applyPatientNameFilter(filters, patientName, authHeader);
+  const result = await appointmentService.findAll(appliedFilters, pagination);
 
   if (!result || !result.appointments) {
     return res.status(200).json({
@@ -312,6 +362,30 @@ const getAllAppointments = asyncHandler(async (req, res) => {
     data: transformedAppointments,
     pagination: result.pagination,
   });
+});
+
+const exportAppointments = asyncHandler(async (req, res) => {
+  const hospitalId = await requireHospitalModule(req, res, "consultations");
+  if (!hospitalId) return;
+
+  const { filters = {}, appointmentIds } = req.body;
+  if (filters.startDate && filters.endDate &&
+      new Date(filters.startDate) > new Date(filters.endDate)) {
+    throw ApiError.badRequest("Start date must be on or before end date.");
+  }
+
+  const { patientName, ...appointmentFilters } = filters;
+  const authorization = req.headers.authorization;
+  const appliedFilters = await applyPatientNameFilter({ ...appointmentFilters, hospitalId }, patientName, authorization);
+  const csv = await buildAppointmentCsv({
+    appointmentIds,
+    findRows: (take) => appointmentService.findExportRows(appliedFilters, appointmentIds, take),
+    findPatients: (ids) => loadAppointmentProfiles(ids, "patients", authorization),
+    findDoctors: (ids) => loadAppointmentProfiles(ids, "doctors", authorization),
+  });
+
+  const filename = `appointments-${new Date().toISOString().slice(0, 10)}.csv`;
+  res.set("Cache-Control", "no-store").attachment(filename).type("text/csv").send(csv);
 });
 
 const getAppointmentById = asyncHandler(async (req, res) => {
@@ -732,9 +806,7 @@ const getHospitalPatients = asyncHandler(async (req, res) => {
     const matchesSearch = (profile) => {
       if (!profile) return false;
 
-      const fullName = `${profile.firstName || ""} ${profile.lastName || ""}`
-        .trim()
-        .toLowerCase();
+      const fullName = getPatientFullName(profile);
 
       return (
         fullName.includes(normalizedSearch) ||
@@ -873,7 +945,37 @@ const applyPaymentOutcome = asyncHandler(async (req, res) => {
   res.status(200).json({ success: true, data: appointment });
 });
 
+/**
+ * GET /api/appointments/hospital/summary
+ *
+ * For these three endpoints the hospital and the sub-admin's permissions come
+ * from the caller's HospitalAdmin record, never from tenant headers.
+ */
+const getHospitalConsultationSummary = asyncHandler(async (req, res) => {
+  const hospitalId = await requireHospitalModule(req, res, "consultations");
+  if (!hospitalId) return;
+  res.status(200).json({ success: true, data: await getHospitalSummary(hospitalId) });
+});
+
+/** GET /api/appointments/hospital/trends */
+const getHospitalConsultationTrends = asyncHandler(async (req, res) => {
+  const hospitalId = await requireHospitalModule(req, res, "consultations");
+  if (!hospitalId) return;
+  res.status(200).json({ success: true, data: await getHospitalTrends(hospitalId) });
+});
+
+/** GET /api/appointments/hospital/patient-summary */
+const getHospitalPatientSummary = asyncHandler(async (req, res) => {
+  const hospitalId = await requireHospitalModule(req, res, "patients");
+  if (!hospitalId) return;
+  res.status(200).json({ success: true, data: await getPatientSummary(hospitalId) });
+});
+
 module.exports = {
+  exportAppointments,
+  getHospitalPatientSummary,
+  getHospitalConsultationSummary,
+  getHospitalConsultationTrends,
   getAllAppointments,
   getAppointmentById,
   getDoctorAppointmentStats,

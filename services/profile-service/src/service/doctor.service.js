@@ -66,9 +66,13 @@ class DoctorService {
       };
     }
 
+    // Filters are ANDed with the hospital restriction so none of them (search
+    // builds its own OR, and unknown keys pass through) can replace it.
     const where = {
-      OR: [{ hospitalId }, { assignedHospitalIds: { has: hospitalId } }],
-      ...this.buildWhereClause(filters)
+      AND: [
+        { OR: [{ hospitalId }, { assignedHospitalIds: { has: hospitalId } }] },
+        this.buildWhereClause(filters)
+      ]
     };
 
     // ── Date Range / Strict Slot Availability Filtering ────────────────────
@@ -680,6 +684,31 @@ class DoctorService {
     return prisma.doctor.delete({
       where: { id }
     });
+  }
+
+  /**
+   * Doctor counts for one hospital, from a single grouped query.
+   */
+  async getHospitalSummary(hospitalId) {
+    // An empty filter must never widen the query to every hospital.
+    if (!hospitalId) {
+      throw new Error('Hospital ID is required');
+    }
+
+    // One row per doctor, so being both primary and assigned counts once.
+    const groups = await prisma.doctor.groupBy({
+      by: ['status'],
+      where: { OR: [{ hospitalId }, { assignedHospitalIds: { has: hospitalId } }] },
+      _count: { _all: true }
+    });
+    const count = Object.fromEntries(groups.map((g) => [g.status, g._count._all]));
+
+    return {
+      totalRegistered: groups.reduce((sum, g) => sum + g._count._all, 0),
+      active: count.ACTIVE || 0,
+      onLeave: count.ON_LEAVE || 0,
+      pendingActivation: count.PENDING || 0
+    };
   }
 
   async findByIdsOrUserIds(ids, search = "") {

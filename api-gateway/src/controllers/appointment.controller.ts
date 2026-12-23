@@ -54,6 +54,19 @@ export class AppointmentController {
         tenantId: user?.tenantId,
       });
 
+      if (path === '/api/appointments/hospital/export') {
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition');
+        const contentType = response.headers['content-type'];
+        if (response.status === 200 && typeof contentType === 'string' &&
+            contentType.startsWith('text/csv')) {
+          res.setHeader('Content-Type', contentType);
+          const disposition = response.headers['content-disposition'];
+          if (typeof disposition === 'string') res.setHeader('Content-Disposition', disposition);
+          res.status(response.status).send(response.data);
+          return;
+        }
+      }
       res.status(response.status).json(response.data);
     } catch (error: any) {
       const status = error.status || HttpStatus.INTERNAL_SERVER_ERROR;

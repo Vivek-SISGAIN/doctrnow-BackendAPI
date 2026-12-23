@@ -5,6 +5,7 @@ const ApiError = require("../utils/ApiError");
 const axios = require("axios");
 const dayjs = require("dayjs");
 const schedulerService = require("./scheduler.service");
+const { RESCHEDULED_NOTE } = require("./hospitalSummary.service");
 const { scheduleAppointmentReminders, cancelAppointmentReminders } = require("../queue/notification.queue");
 
 class AppointmentService {
@@ -59,6 +60,7 @@ class AppointmentService {
     startDate,
     endDate,
     search,
+    excludeRescheduled,
   }) {
     const where = {};
 
@@ -84,8 +86,18 @@ class AppointmentService {
       where.hospitalId = hospitalId;
     }
 
+    // One status, or a comma-separated list such as "CONFIRMED,PENDING".
     if (status) {
-      where.status = status;
+      const statuses = String(status).split(",");
+      where.status = statuses.length > 1 ? { in: statuses } : statuses[0];
+    }
+
+    // reschedule() leaves the old row CANCELLED; the summary does not count it.
+    // notes is nullable, and NOT alone would also drop rows that have none.
+    if (String(excludeRescheduled) === "true") {
+      where.AND = [
+        { OR: [{ notes: null }, { NOT: { notes: { endsWith: RESCHEDULED_NOTE } } }] },
+      ];
     }
 
     if (paymentStatus) {
@@ -122,9 +134,42 @@ class AppointmentService {
     return where;
   }
 
+  async findMatchingPatientIds(filters) {
+    const appointments = await prisma.appointment.findMany({
+      where: this.buildWhereClause(filters),
+      distinct: ["patientId"],
+      select: { patientId: true },
+    });
+    return appointments.map(({ patientId }) => patientId);
+  }
+
   /**
-   * Find appointment by ID
+   * Select the CSV fields from the same filtered appointments as the list.
    */
+  async findExportRows(filters, appointmentIds, take) {
+    const where = this.buildWhereClause(filters);
+    if (appointmentIds) where.id = { in: appointmentIds };
+
+    return prisma.appointment.findMany({
+      where,
+      take,
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      select: {
+        id: true,
+        patientId: true,
+        doctorId: true,
+        consultationType: true,
+        status: true,
+        paymentStatus: true,
+        cancellationReason: true,
+        reason: true,
+        notes: true,
+        createdAt: true,
+        slot: { select: { startTime: true, endTime: true } },
+      },
+    });
+  }
+
   async findById(id) {
     const appointment = await prisma.appointment.findUnique({
       where: { id },

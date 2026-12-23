@@ -391,3 +391,98 @@ describe('Insurance Verification Service (Phase 1 & API Adapter)', () => {
     assert.equal(res.patientSummary.coveredAmount, 400);
   });
 });
+
+
+describe('Hospital verification queue date filters', () => {
+  function stubPrismaMethod(t, delegate, method, implementation) {
+    const original = delegate[method];
+    const stub = t.mock.fn(implementation);
+    delegate[method] = stub;
+    t.after(() => { delegate[method] = original; });
+    return stub;
+  }
+
+  it('combines tenant, status and date bounds before paging and enriches only the returned rows', async (t) => {
+    const createdAtFrom = new Date('2026-12-20T20:00:00.000Z');
+    const createdAtBefore = new Date('2026-12-21T20:00:00.000Z');
+    const status = 'VERIFICATION_PENDING';
+    const records = [
+      { id: 'before-start', createdAt: new Date(createdAtFrom.getTime() - 1) },
+      { id: 'at-start', createdAt: createdAtFrom },
+      { id: 'before-end', createdAt: new Date(createdAtBefore.getTime() - 1) },
+      { id: 'at-end', createdAt: createdAtBefore },
+      { id: 'other-tenant', createdAt: createdAtFrom, hospitalId: 'hospital-other' },
+      { id: 'other-status', createdAt: createdAtFrom, status: 'APPROVED' },
+    ].map((record) => ({
+      appointmentId: 'appointment-' + record.id,
+      hospitalId: 'hospital-1',
+      status,
+      ...record,
+    }));
+
+    const matchingRecords = (where) => records.filter((record) =>
+      record.hospitalId === where.hospitalId &&
+      record.status === where.status &&
+      record.createdAt >= where.createdAt.gte &&
+      record.createdAt < where.createdAt.lt
+    );
+    const findMany = stubPrismaMethod(t, prisma.insuranceVerification, 'findMany', async ({ where, skip, take }) =>
+      matchingRecords(where).slice(skip, skip + take)
+    );
+    const count = stubPrismaMethod(t, prisma.insuranceVerification, 'count', async ({ where }) => matchingRecords(where).length);
+    const transactions = stubPrismaMethod(t, prisma.transaction, 'findMany', async () => [
+      { appointmentId: 'appointment-before-end', status: 'SUCCESS' },
+      { appointmentId: 'appointment-before-end', status: 'PENDING' },
+    ]);
+
+    const result = await insuranceVerificationService.listForHospital('hospital-1', {
+      status, page: '2', limit: '1', createdAtFrom, createdAtBefore,
+    });
+    const itemQuery = findMany.mock.calls[0].arguments[0];
+    assert.deepEqual(itemQuery, {
+      where: { hospitalId: 'hospital-1', status, createdAt: { gte: createdAtFrom, lt: createdAtBefore } },
+      orderBy: [{ slaDueAt: 'asc' }, { createdAt: 'desc' }],
+      skip: 1,
+      take: 1,
+    });
+    assert.equal(count.mock.calls[0].arguments[0].where, itemQuery.where);
+    assert.deepEqual(matchingRecords(itemQuery.where).map(({ id }) => id), ['at-start', 'before-end']);
+    assert.deepEqual(transactions.mock.calls[0].arguments[0], {
+      where: { appointmentId: { in: ['appointment-before-end'] }, status: { not: 'FAILED' } },
+      orderBy: { createdAt: 'desc' },
+      select: { appointmentId: true, status: true },
+    });
+    assert.deepEqual(result, {
+      items: [{ ...records[2], copayPaymentStatus: 'PAID' }],
+      pagination: { page: 2, limit: 1, total: 2 },
+    });
+  });
+
+  it('keeps the default predicate and paging without dates and supports one-sided bounds', async (t) => {
+    const findMany = stubPrismaMethod(t, prisma.insuranceVerification, 'findMany', async () => []);
+    const count = stubPrismaMethod(t, prisma.insuranceVerification, 'count', async () => 0);
+    const transactions = stubPrismaMethod(t, prisma.transaction, 'findMany', async () => []);
+
+    const boundary = new Date('2026-12-20T20:00:00.000Z');
+    const scenarios = [
+      [undefined, undefined],
+      [{ createdAtFrom: boundary }, { gte: boundary }],
+      [{ createdAtBefore: boundary }, { lt: boundary }],
+    ];
+    for (const [options, predicate] of scenarios) {
+      const result = await insuranceVerificationService.listForHospital('hospital-1', options);
+      assert.deepEqual(result, { items: [], pagination: { page: 1, limit: 20, total: 0 } });
+      const index = findMany.mock.callCount() - 1;
+      const itemQuery = findMany.mock.calls[index].arguments[0];
+      assert.deepEqual(itemQuery, {
+        where: predicate ? { hospitalId: 'hospital-1', createdAt: predicate } : { hospitalId: 'hospital-1' },
+        orderBy: [{ slaDueAt: 'asc' }, { createdAt: 'desc' }],
+        skip: 0,
+        take: 20,
+      });
+      assert.equal(count.mock.calls[index].arguments[0].where, itemQuery.where);
+    }
+
+    assert.equal(transactions.mock.callCount(), 0);
+  });
+});

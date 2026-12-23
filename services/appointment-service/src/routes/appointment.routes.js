@@ -6,6 +6,7 @@ const {
   getDoctorAppointmentStats,
   createAppointment,
   updateAppointment,
+  exportAppointments,
   cancelAppointment,
   previewCancellation,
   rescheduleAppointment,
@@ -18,10 +19,14 @@ const {
   getHospitalPatients,
   getPreviouslyConsultedDoctors,
   applyPaymentOutcome,
+  getHospitalConsultationSummary,
+  getHospitalPatientSummary,
+  getHospitalConsultationTrends,
 } = require("../controllers/appointment.controller");
 const {
   createAppointmentSchema,
   updateAppointmentSchema,
+  exportAppointmentsSchema,
   rescheduleAppointmentSchema,
   cancelAppointmentSchema,
 } = require("../validations/appointment.validation");
@@ -104,6 +109,12 @@ router.get("/", getAllAppointments);
 
 /** GET /api/appointments/stats/doctor/:doctorId */
 router.get("/stats/doctor/:doctorId", getDoctorAppointmentStats);
+
+/** GET /api/appointments/hospital/summary - must be before /:id to avoid matching as id */
+router.post("/hospital/export", validate(exportAppointmentsSchema), exportAppointments);
+router.get("/hospital/summary", getHospitalConsultationSummary);
+router.get("/hospital/trends", getHospitalConsultationTrends);
+router.get("/hospital/patient-summary", getHospitalPatientSummary);
 
 /** POST /api/appointments/mark-missed-no-shows - must be before /:id to avoid matching as id */
 router.post("/mark-missed-no-shows", markMissedAsNoShow);

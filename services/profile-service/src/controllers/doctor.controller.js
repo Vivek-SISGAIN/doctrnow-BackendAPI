@@ -7,6 +7,29 @@ const asyncHandler = require('../utils/asyncHandler');
 const { uploadToS3 } = require('../utils/s3Handler');
 const { publishAuditEvent, extractActor } = require('../utils/auditPublisher');
 
+/**
+ * Doctor counts for the caller's own hospital. The hospital comes from the
+ * caller's HospitalAdmin record, never from tenant headers or the request. The
+ * gateway sets x-user-id and x-user-role from the token and does not forward
+ * client copies of them.
+ */
+const getDoctorSummary = asyncHandler(async (req, res) => {
+  const userId = req.headers['x-user-id'];
+  const admin = req.headers['x-user-role'] === 'HOSPITAL_ADMIN' && userId
+    ? await prisma.hospitalAdmin.findUnique({ where: { userId } })
+    : null;
+  // Same rule as the portal's usePermissions().
+  const allowed = admin &&
+    (admin.subRole === 'MASTER_ADMIN' || admin.permissions.includes('doctors'));
+
+  if (!allowed) {
+    throw ApiError.forbidden('Not authorized to view the doctor summary');
+  }
+
+  const data = await doctorService.getHospitalSummary(admin.hospitalId);
+  res.status(200).json({ success: true, data });
+});
+
 const getAllDoctors = asyncHandler(async (req, res) => {
   const {
     specialty,
@@ -739,6 +762,7 @@ const updateDoctorProfileImage = asyncHandler(async (req, res) => {
 });
 
 module.exports = {
+  getDoctorSummary,
   getDoctorById,
   updateDoctor,
   createDoctor,

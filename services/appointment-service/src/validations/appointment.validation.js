@@ -91,7 +91,29 @@ const cancelAppointmentSchema = Joi.object({
   cancelledBy: Joi.string().valid('PATIENT', 'DOCTOR', 'patient', 'doctor').optional()
 });
 
+const exportDate = Joi.string().isoDate();
+const exportAppointmentsSchema = Joi.alternatives().try(
+  Joi.object({
+    scope: Joi.valid("loaded").required(),
+    appointmentIds: Joi.array().items(Joi.string().uuid()).unique().min(1).max(100).required(),
+  }),
+  Joi.object({
+    scope: Joi.valid("all").required(),
+    filters: Joi.object({
+      search: Joi.string().trim().max(128),
+      patientName: Joi.string().trim().max(128),
+      status: Joi.string().pattern(/^(PENDING|CONFIRMED|COMPLETED|CANCELLED|NO_SHOW)(,(PENDING|CONFIRMED|COMPLETED|CANCELLED|NO_SHOW))*$/).max(100),
+      paymentStatus: Joi.string().valid("PENDING", "PAID", "FAILED", "REFUNDED", "PARTIALLY_REFUNDED"),
+      doctorId: Joi.string().uuid(),
+      startDate: exportDate,
+      endDate: exportDate,
+      excludeRescheduled: Joi.boolean().strict(),
+    }).required(),
+  }),
+);
+
 module.exports = {
+  exportAppointmentsSchema,
   createAppointmentSchema,
   updateAppointmentSchema,
   rescheduleAppointmentSchema,

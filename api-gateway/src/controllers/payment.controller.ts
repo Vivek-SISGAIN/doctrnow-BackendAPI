@@ -142,10 +142,11 @@ export class PaymentController {
 
   private extractHeaders(req: Request): Record<string, string> {
     const headers: Record<string, string> = {};
+    // Tenant identity comes only from the verified token (see tenantId above).
+    // Never forward a client-supplied x-tenant-id: it would override that value.
     const allowedHeaders = [
       'content-type',
       'accept',
-      'x-tenant-id',
       'authorization',
       'x-correlation-id',
       'x-client',

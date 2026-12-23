@@ -70,3 +70,6 @@ coverage/
 *.crt
 *.cert
 
+
+# Markdown files
+*.md

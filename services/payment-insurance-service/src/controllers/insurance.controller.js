@@ -2,7 +2,9 @@
 
 const insuranceVerificationService = require('../services/insuranceVerification.service');
 const externalApiAdapter = require('../services/insuranceAdapters/externalApi.adapter');
-const { requirePatient, requireHospitalAdmin, requireSuperAdmin, resolveReadScope } = require('../utils/roleGuards');
+const { normalizeVerificationDateRange, VerificationDateRangeError } = require('../utils/verificationDateRange');
+const { requirePatient, requireSuperAdmin } = require('../utils/roleGuards');
+const { requireHospitalModule } = require('../utils/requireHospitalModule');
 
 class InsuranceController {
   /**
@@ -57,17 +59,72 @@ class InsuranceController {
    */
   listHospitalVerifications = async (req, res, next) => {
     try {
-      const auth = requireHospitalAdmin(req, res);
+      const auth = await requireHospitalModule(req, res, 'insurance_claims');
       if (!auth) return;
 
       const { status, page, limit } = req.query;
+      const queryStart = req.originalUrl.indexOf('?');
+      const query = new URLSearchParams(queryStart === -1 ? '' : req.originalUrl.slice(queryStart + 1));
+      const keys = [...query.keys()];
+
+      // Read dates before HPP normalization or the parsed query parameter limit can hide values.
+      for (const key of ['startDate', 'endDate']) {
+        if (query.getAll(key).length > 1 || keys.some((name) => name.startsWith(key + '['))) {
+          throw new VerificationDateRangeError(key + ' must be supplied as a single date');
+        }
+      }
+
+      const dateBounds = normalizeVerificationDateRange(
+        query.get('startDate') ?? undefined,
+        query.get('endDate') ?? undefined
+      );
       const data = await insuranceVerificationService.listForHospital(auth.hospitalId, {
         status,
         page,
         limit,
+        ...dateBounds,
       });
 
       return res.status(200).json({ success: true, data });
+    } catch (error) {
+      if (error instanceof VerificationDateRangeError) {
+        return res.status(400).json({ success: false, message: error.message });
+      }
+      return next(error);
+    }
+  };
+
+  /**
+   * GET /api/insurance/verifications/hospital/summary
+   * Hospital Admin dashboard counts. Returns no patient data.
+   */
+  getHospitalVerificationSummary = async (req, res, next) => {
+    try {
+      const auth = await requireHospitalModule(req, res, 'insurance_claims');
+      if (!auth) return;
+
+      const data = await insuranceVerificationService.getHospitalSummary(auth.hospitalId);
+      return res.status(200).json({ success: true, data });
+    } catch (error) {
+      return next(error);
+    }
+  };
+
+  /**
+   * GET /api/insurance/verifications/hospital/queue
+   * The few pending verifications shown on the dashboard.
+   */
+  getHospitalVerificationQueue = async (req, res, next) => {
+    try {
+      const auth = await requireHospitalModule(req, res, 'insurance_claims');
+      if (!auth) return;
+
+      const limit = Number(req.query.limit ?? 5);
+      if (!Number.isInteger(limit) || limit < 1 || limit > 10) {
+        return res.status(400).json({ success: false, message: 'limit must be a whole number from 1 to 10' });
+      }
+      const items = await insuranceVerificationService.getHospitalQueue(auth.hospitalId, limit);
+      return res.status(200).json({ success: true, data: { items } });
     } catch (error) {
       return next(error);
     }
@@ -133,11 +190,11 @@ class InsuranceController {
       const userId = req.headers['x-user-id'];
       let hospitalId = null;
 
-      if (role === 'HOSPITAL_ADMIN' || role === 'SUPER_ADMIN') {
-        const scope = resolveReadScope(req, res);
-        if (!scope) return;
-        hospitalId = scope.hospitalId;
-      } else if (role !== 'PATIENT' || !userId) {
+      if (role === 'HOSPITAL_ADMIN') {
+        const auth = await requireHospitalModule(req, res, 'insurance_claims');
+        if (!auth) return;
+        hospitalId = auth.hospitalId;
+      } else if (role !== 'SUPER_ADMIN' && (role !== 'PATIENT' || !userId)) {
         return res.status(403).json({
           success: false,
           message: 'Forbidden: valid PATIENT, HOSPITAL_ADMIN, or SUPER_ADMIN role required.',
@@ -179,7 +236,7 @@ class InsuranceController {
    */
   submitHospitalDecision = async (req, res, next) => {
     try {
-      const auth = requireHospitalAdmin(req, res);
+      const auth = await requireHospitalModule(req, res, 'insurance_claims');
       if (!auth) return;
 
       const existing = await insuranceVerificationService.getById(req.params.id, {
@@ -255,12 +312,27 @@ class InsuranceController {
    */
   requestRecheck = async (req, res, next) => {
     try {
-      const role = req.headers['x-user-role'] || 'SYSTEM';
-      const userId = req.headers['x-user-id'] || 'SYSTEM';
+      const auth = await requireHospitalModule(req, res, 'insurance_claims');
+      if (!auth) return;
+      const userId = req.headers['x-user-id'];
+
+      const found = await insuranceVerificationService.getById(req.params.id, {
+        role: 'HOSPITAL_ADMIN',
+        userId,
+        hospitalId: auth.hospitalId,
+      });
+      if (!found) {
+        return res.status(404).json({ success: false, message: 'Insurance verification not found.' });
+      }
+      // Reopening a denial would allow a decision on an appointment already released.
+      if (['NOT_ELIGIBLE', 'OUT_OF_NETWORK_NOT_COVERED', 'REJECTED'].includes(found.verification.status)) {
+        return res.status(409).json({ success: false, message: 'A denied verification cannot be reopened.' });
+      }
+
       const data = await insuranceVerificationService.requestRecheck(
         req.params.id,
         req.body?.reason,
-        { userId, role }
+        { userId, role: 'HOSPITAL_ADMIN' }
       );
       return res.status(200).json({
         success: true,

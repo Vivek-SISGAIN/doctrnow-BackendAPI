@@ -1,7 +1,10 @@
 'use strict';
 
 const prisma = require('../config/prismaClient');
+const { getRevenueSummary, getRevenueMovements, getRevenueTrends } = require('../services/revenueSummary.service');
 const { requireHospitalAdmin, getPagination } = require('../utils/roleGuards');
+const { requireHospitalAdminRecord, requireHospitalModule } = require('../utils/requireHospitalModule');
+const { getRecentActivity } = require('../services/recentActivity.service');
 const { syncRefundsForTransaction } = require('../services/reconciliation.service');
 
 /**
@@ -367,7 +370,77 @@ async function listHospitalRefunds(req, res) {
   });
 }
 
+/**
+ * Allows a hospital admin who may view revenue; otherwise sends the response and
+ * returns null. Sub-admin permissions live in profile-service, so they are read
+ * from there.
+ */
+const requireRevenueViewer = (req, res) => requireHospitalModule(req, res, 'revenue');
+
+/** GET /api/payments/stripe/hospital/revenue-summary */
+async function getHospitalRevenueSummary(req, res) {
+  const auth = await requireRevenueViewer(req, res);
+  if (!auth) return;
+
+  const data = await getRevenueSummary(auth.hospitalId);
+  return res.status(200).json({ success: true, data });
+}
+
+/** GET /api/payments/stripe/hospital/revenue-summary/movements?period=today|month&page=1 */
+async function getHospitalRevenueMovements(req, res) {
+  const auth = await requireRevenueViewer(req, res);
+  if (!auth) return;
+
+  const { period } = req.query;
+  if (period !== 'today' && period !== 'month') {
+    return res.status(400).json({ success: false, message: 'period must be today or month.' });
+  }
+
+  const { page, limit, skip, take } = getPagination(req, 50, 50);
+  const { count, ...data } = await getRevenueMovements(auth.hospitalId, period, { skip, take });
+  return res.status(200).json({
+    success: true,
+    data: { ...data, pagination: { page, limit, total: count, totalPages: Math.ceil(count / limit) } },
+  });
+}
+
+/**
+ * GET /api/payments/stripe/hospital/recent-activity
+ * Money events need the revenue module, insurance events insurance_claims.
+ */
+async function getHospitalRecentActivity(req, res) {
+  const admin = await requireHospitalAdminRecord(req, res);
+  if (!admin) return;
+
+  const limit = Number(req.query.limit ?? 6);
+  if (!Number.isInteger(limit) || limit < 1 || limit > 10) {
+    return res.status(400).json({ success: false, message: 'limit must be a whole number from 1 to 10' });
+  }
+  const items = await getRecentActivity(admin.hospitalId, {
+    money: admin.has('revenue'),
+    insurance: admin.has('insurance_claims'),
+    limit,
+  });
+  return res.status(200).json({ success: true, data: { items } });
+}
+
+/** GET /api/payments/stripe/hospital/revenue-trends?period=1m|6m|12m */
+async function getHospitalRevenueTrends(req, res) {
+  const auth = await requireRevenueViewer(req, res);
+  if (!auth) return;
+
+  const { period } = req.query;
+  if (!['1m', '6m', '12m'].includes(period)) {
+    return res.status(400).json({ success: false, message: 'period must be 1m, 6m or 12m' });
+  }
+  return res.status(200).json({ success: true, data: await getRevenueTrends(auth.hospitalId, period) });
+}
+
 module.exports = {
+  getHospitalRevenueTrends,
+  getHospitalRecentActivity,
+  getHospitalRevenueSummary,
+  getHospitalRevenueMovements,
   listHospitalTransactions,
   getHospitalTransactionById,
   getHospitalStats,

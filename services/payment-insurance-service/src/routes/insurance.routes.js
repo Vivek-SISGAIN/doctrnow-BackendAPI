@@ -11,7 +11,9 @@ router.patch('/verifications/:id/resubmit', insuranceController.resubmitDetails)
 
 // Hospital Portal, Patient Portal & Super Admin Verification Queues
 router.get('/verifications/hospital', insuranceController.listHospitalVerifications);
-router.get('/verifications/patient', insuranceController.listPatientVerifications);
+router.get('/verifications/hospital/summary', insuranceController.getHospitalVerificationSummary);
+router.get('/verifications/hospital/queue', insuranceController.getHospitalVerificationQueue);
+router.get('/verifications/patient',insuranceController.listPatientVerifications);
 router.get('/verifications/admin', insuranceController.listAdminVerifications);
 router.patch('/verifications/:id/hospital-decision', insuranceController.submitHospitalDecision);
 

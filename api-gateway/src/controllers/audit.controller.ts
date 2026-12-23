@@ -10,6 +10,8 @@ import {
   UseGuards,
   UnauthorizedException,
   BadRequestException,
+  ForbiddenException,
+  BadGatewayException,
   HttpStatus,
   HttpCode,
 } from '@nestjs/common';
@@ -20,11 +22,54 @@ import { Roles, UserRole } from '../common/decorators/roles.decorator';
 import { publishBusinessAuditEvent } from '../services/auditPublisher';
 import { SkipThrottle } from '@nestjs/throttler';
 import * as jwt from 'jsonwebtoken';
+import { HttpProxyService } from '../http-proxy/http-proxy.service';
+import { findRecentActivity, MODULES } from '../services/recentActivity';
 
 @ApiTags('audit')
 @Controller('audit')
 @SkipThrottle()
 export class AuditController {
+  constructor(private readonly httpProxyService: HttpProxyService) {}
+
+  @Get('recent-activity')
+  @ApiBearerAuth('JWT-auth')
+  @UseGuards(JwtAuthGuard)
+  @Roles(UserRole.HOSPITAL_ADMIN)
+  @ApiOperation({ summary: "Newest appointment and doctor activity for the admin's hospital" })
+  async getRecentActivity(@Req() req: any, @Query('limit') rawLimit?: string) {
+    const limit = rawLimit === undefined ? 6 : Number(rawLimit);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 10) {
+      throw new BadRequestException('limit must be a whole number from 1 to 10');
+    }
+    const userId = req.user?.userId;
+    if (!userId) throw new ForbiddenException('Not authorized to view activity.');
+
+    // Hospital and permissions come from the admin's record, never from client headers.
+    let response: any;
+    try {
+      response = await this.httpProxyService.proxyRequest('PROFILE', {
+        method: 'GET',
+        url: `/api/hospital-admins/${encodeURIComponent(userId)}`,
+        correlationId: (req.headers['x-correlation-id'] as string) || `req-${Date.now()}`,
+        userId,
+        role: req.user.role,
+        timeout: 5000,
+      });
+    } catch {
+      throw new BadGatewayException('Could not verify permissions.');
+    }
+    const admin = response.data?.data;
+    if (response.status !== 200 || admin?.userId !== userId || !admin.hospitalId) {
+      throw new ForbiddenException('Not authorized to view activity.');
+    }
+
+    // Same rule as the portal's usePermissions().
+    const modules = MODULES.filter(
+      (m) => admin.subRole === 'MASTER_ADMIN' || admin.permissions?.includes(m),
+    );
+    return { items: await findRecentActivity(admin.hospitalId, modules, limit) };
+  }
+
   @Get('logs')
   @ApiBearerAuth('JWT-auth')
   @UseGuards(JwtAuthGuard)
