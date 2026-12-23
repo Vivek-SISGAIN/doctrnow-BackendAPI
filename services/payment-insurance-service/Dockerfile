@@ -38,5 +38,5 @@
   RUN addgroup -S nodejs && adduser -S nodejs -G nodejs
   USER nodejs
   
-EXPOSE 3009
-CMD ["node", "dist/main.js"]
+EXPOSE 3006
+CMD ["node", "dist/server.js"]

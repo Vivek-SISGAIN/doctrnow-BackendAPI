@@ -8,11 +8,6 @@
   
   RUN npm install --legacy-peer-deps
 
-  # Pin TypeScript to v5 inside the builder only — the project's TS 6.x errors on
-  # the deprecated `moduleResolution: "node"` setting in tsconfig.json. Avoids
-  # touching package.json / tsconfig on the host.
-  RUN npm install --no-save --legacy-peer-deps typescript@5
-
   RUN npx prisma generate
 
   COPY . .
