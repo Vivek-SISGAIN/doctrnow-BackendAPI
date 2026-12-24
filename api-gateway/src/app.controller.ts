@@ -1,4 +1,5 @@
 import { Controller, Get } from '@nestjs/common';
+import * as path from 'path';
 import { ApiTags, ApiOperation, ApiResponse } from '@nestjs/swagger';
 import {
   HealthCheckService,
@@ -34,16 +35,19 @@ export class AppController {
     description: 'Gateway is unhealthy',
   })
   check() {
+    const diskPath =
+      process.platform === 'win32' ? path.parse(process.cwd()).root : '/';
     const checks: Array<() => Promise<any>> = [
       () => this.memory.checkHeap('memory_heap', 150 * 1024 * 1024), // 150MB
       () => this.memory.checkRSS('memory_rss', 300 * 1024 * 1024), // 300MB
       () =>
         this.disk.checkStorage('storage', {
-          path: '/',
+          path: diskPath,
           thresholdPercent: 0.9, // Alert if disk usage > 90%
         }),
     ];
-    const redisOptional = this.configService.get<boolean>('REDIS_OPTIONAL', false);
+    const redisOptionalRaw = this.configService.get<string | boolean>('REDIS_OPTIONAL', false);
+    const redisOptional = redisOptionalRaw === true || redisOptionalRaw === 'true';
     if (!redisOptional) {
       checks.push(() => this.redis.isHealthy('redis'));
     }
