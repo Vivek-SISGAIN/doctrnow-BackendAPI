@@ -151,6 +151,7 @@ class PrescriptionService {
         name: m.name,
         strength: m.strength,
         type: m.type || null,
+        route: m.route || null,
         dosage: m.dosage,
         frequency: m.frequency,
         duration: m.duration,

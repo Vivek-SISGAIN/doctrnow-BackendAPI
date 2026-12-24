@@ -27,8 +27,41 @@
  */
 
 const PDFDocument = require('pdfkit');
+const fs = require('fs');
+const path = require('path');
 const { generateQrMatrix } = require('../utils/qrMatrix');
 const https = require('https');
+
+const ARABIC_FONT_REGULAR = path.join(__dirname, '../assets/fonts/tahoma.ttf');
+const ARABIC_FONT_BOLD = path.join(__dirname, '../assets/fonts/tahomabd.ttf');
+
+function registerBilingualFonts(doc) {
+  let hasArabic = false;
+  try {
+    if (fs.existsSync(ARABIC_FONT_REGULAR)) {
+      doc.registerFont('Arabic', ARABIC_FONT_REGULAR);
+      doc.registerFont('Arabic-Bold', fs.existsSync(ARABIC_FONT_BOLD) ? ARABIC_FONT_BOLD : ARABIC_FONT_REGULAR);
+      hasArabic = true;
+    }
+  } catch (e) {
+    console.warn('[PrescriptionPdfService] Arabic font registration skipped:', e.message);
+  }
+  return hasArabic;
+}
+
+function drawBilingualLabel(doc, enText, arText, x, y, options = {}) {
+  const { fontSize = 8, color = C.slate500, bold = true, width, align } = options;
+  const enFont = bold ? 'Helvetica-Bold' : 'Helvetica';
+  const arFont = bold ? 'Arabic-Bold' : 'Arabic';
+  if (!doc._hasArabicFont) {
+    doc.font(enFont).fontSize(fontSize).fillColor(color).text(enText, x, y, { ...(width ? { width } : {}), ...(align ? { align } : {}) });
+    return;
+  }
+  doc.font(enFont).fontSize(fontSize).fillColor(color)
+    .text(`${enText}  •  `, x, y, { continued: true, ...(width ? { width } : {}), ...(align ? { align } : {}) });
+  doc.font(arFont).fontSize(fontSize).fillColor(color)
+    .text(arText, { features: ['rtla', 'arab'], continued: false });
+}
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 const PAGE_W = 595.28;           // A4 width  (pt)
@@ -235,6 +268,7 @@ class PrescriptionPdfService {
 
     return new Promise((resolve, reject) => {
       const doc = new PDFDocument({ size: 'A4', margin: MARGIN, info: { Title: `Rx ${documentModel.prescription?.rxId || ''}`, Author: 'DoctrNow' } });
+      doc._hasArabicFont = registerBilingualFonts(doc);
       const chunks = [];
       doc.on('data', c => chunks.push(c));
       doc.on('end', () => resolve(Buffer.concat(chunks)));
@@ -285,7 +319,18 @@ class PrescriptionPdfService {
 
     doc.font('Helvetica').fontSize(8).fillColor(C.slate500)
       .text(`License No: ${facility.license}`, MARGIN, y, { align: 'center', width: CONTENT_W });
-    y = doc.y + 10;
+    y = doc.y + 4;
+
+    doc.font('Helvetica-Bold').fontSize(9).fillColor(C.sky700)
+      .text('ELECTRONIC PRESCRIPTION', MARGIN, y, { align: 'center', width: CONTENT_W });
+    y = doc.y + 2;
+    if (doc._hasArabicFont) {
+      doc.font('Arabic-Bold').fontSize(9).fillColor(C.sky700)
+        .text('وصفة طبية إلكترونية', MARGIN, y, { align: 'center', width: CONTENT_W, features: ['rtla', 'arab'] });
+      y = doc.y + 8;
+    } else {
+      y += 6;
+    }
 
     // border-b-2 border-sky-700
     doc.moveTo(MARGIN, y).lineTo(MARGIN + CONTENT_W, y).strokeColor(C.sky700).lineWidth(2).stroke();
@@ -334,8 +379,7 @@ class PrescriptionPdfService {
       card(doc, MARGIN, y, CONTENT_W, cardH, C.sky50, C.sky200);
 
       // Section label
-      doc.font('Helvetica-Bold').fontSize(8).fillColor(C.slate500)
-        .text('VITALS AT CONSULTATION', MARGIN + 12, y + 10, { characterSpacing: 1 });
+      drawBilingualLabel(doc, 'VITALS AT CONSULTATION', 'العلامات الحيوية', MARGIN + 12, y + 10, { fontSize: 8, color: C.slate500, bold: true });
 
       if (vitalsList.length > 0) {
         const rowY = y + 26;
@@ -370,40 +414,59 @@ class PrescriptionPdfService {
     // SECTION 4 · Patient Details
     // ─────────────────────────────────────────────────────────────────────────
     const allergies = (patient.allergies || []).filter(Boolean);
+    const secondaryDiagStr = Array.isArray(prescription.secondaryDiagnoses) && prescription.secondaryDiagnoses.length > 0
+      ? prescription.secondaryDiagnoses.join(', ')
+      : '';
+    const secondaryExtra = secondaryDiagStr ? 26 : 0;
     const allergyExtra = allergies.length > 0
       ? 14 + 22 + 10   // label row + pill row + bottom pad
       : 0;
-    const patientCardH = 90 + allergyExtra;
+    const patientCardH = 92 + secondaryExtra + allergyExtra;
 
     ensureSpace(doc, patientCardH + 14, imgBuf);
 
     card(doc, MARGIN, y, CONTENT_W, patientCardH, C.slate50, C.slate200);
 
-    doc.font('Helvetica-Bold').fontSize(8).fillColor(C.slate500)
-      .text('PATIENT DETAILS', MARGIN + 12, y + 10, { characterSpacing: 1 });
+    drawBilingualLabel(doc, 'PATIENT DETAILS', 'بيانات المريض', MARGIN + 12, y + 10, { fontSize: 8, color: C.slate500, bold: true });
 
-    // Row 1: Name | MRN | Diagnosis
+    // Row 1: Name | MRN | Diagnosis (+ ICD-10)
     const COL1 = MARGIN + 12, W1 = 150;
     const COL2 = MARGIN + 12 + 170, W2 = 120;
     const COL3 = MARGIN + 12 + 310, W3 = 177;
 
+    const diagText = prescription.icd10Code
+      ? `${rv(prescription.diagnosis)} (${prescription.icd10Code})`
+      : prescription.diagnosis;
+
     labelValue(doc, COL1, y + 26, W1, 'Patient Name', patient.patient);
     labelValue(doc, COL2, y + 26, W2, 'MRN', patient.mrn);
-    labelValue(doc, COL3, y + 26, W3, 'Diagnosis', prescription.diagnosis);
+    labelValue(doc, COL3, y + 26, W3, 'Diagnosis', diagText);
 
     // Row 2: Age/Gender | Emirates ID | Blood Group
     labelValue(doc, COL1, y + 60, W1, 'Age / Gender', `${calcAge(patient.dateOfBirth, patient.age)} / ${formatGender(patient.gender)}`);
     labelValue(doc, COL2, y + 60, W2, 'Emirates ID', patient.emiratesId);
     labelValue(doc, COL3, y + 60, W3, 'Blood Group', formatBloodGroup(patient.bloodGroup), C.rose700);
 
+    // Secondary Diagnoses
+    if (secondaryDiagStr) {
+      const secTop = y + 90;
+      doc.font('Helvetica').fontSize(8).fillColor(C.slate500)
+        .text(`Secondary Diagnoses: `, COL1, secTop, { continued: true });
+      doc.font('Helvetica-Bold').fontSize(8.5).fillColor(C.slate700)
+        .text(secondaryDiagStr, { width: CONTENT_W - 24 });
+    }
+
     // Allergies
     if (allergies.length > 0) {
-      const allergyTop = y + 88;
+      const allergyTop = y + 88 + secondaryExtra;
       doc.moveTo(MARGIN + 12, allergyTop).lineTo(MARGIN + CONTENT_W - 12, allergyTop)
         .strokeColor(C.slate200).lineWidth(0.5).stroke();
 
-      doc.font('Helvetica-Bold').fontSize(8).fillColor(C.rose700)
-        .text('⚠  KNOWN ALLERGIES', MARGIN + 12, allergyTop + 6, { characterSpacing: 0.5 });
+      drawBilingualLabel(doc, '⚠  KNOWN ALLERGIES', 'الحساسية المعروفة', MARGIN + 12, allergyTop + 6, {
+        fontSize: 8,
+        color: C.rose700,
+        bold: true,
+      });
 
       let px = MARGIN + 12;
       allergies.forEach(allergy => {
@@ -428,8 +491,7 @@ class PrescriptionPdfService {
       // small sky-600 dot  +  label
       doc.circle(MARGIN + 14, y + 14, 4).fill(C.sky600);
       doc.fillColor(C.slate500);
-      doc.font('Helvetica-Bold').fontSize(8).fillColor(C.slate500)
-        .text("DOCTOR'S NOTES", MARGIN + 22, y + 10, { characterSpacing: 1 });
+      drawBilingualLabel(doc, "DOCTOR'S NOTES", 'ملاحظات الطبيب', MARGIN + 22, y + 10, { fontSize: 8, color: C.slate500, bold: true });
 
       doc.font('Helvetica').fontSize(10).fillColor(C.slate700)
         .text(notes.trim(), MARGIN + 12, y + 24, { width: CONTENT_W - 24 });
@@ -442,12 +504,12 @@ class PrescriptionPdfService {
     // ─────────────────────────────────────────────────────────────────────────
     ensureSpace(doc, 30, imgBuf);
 
-    doc.font('Helvetica-Bold').fontSize(11).fillColor(C.slate900).text('Medications', MARGIN, y);
+    drawBilingualLabel(doc, 'Medications', 'الأدوية الموصوفة', MARGIN, y, { fontSize: 11, color: C.slate900, bold: true });
     y = doc.y + 8;
 
     const medications = prescription.medications || [];
     const MED_W = (CONTENT_W - 10) / 2;   // two-column grid
-    const MED_H = 58;
+    const MED_H = 78;
 
     for (let i = 0; i < medications.length; i += 2) {
       ensureSpace(doc, MED_H + 10, imgBuf);
@@ -461,6 +523,47 @@ class PrescriptionPdfService {
     }
 
     y = doc.y + 4;
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // SECTION 6B · Recommended Tests + Follow-up & Medical Certificate
+    // ─────────────────────────────────────────────────────────────────────────
+    const recTests = Array.isArray(prescription.recommendedTests) ? prescription.recommendedTests.filter(Boolean) : [];
+    const hasFollowOrCert = Boolean(prescription.followUpDays || prescription.medicalCertificate?.issued);
+    if (recTests.length > 0 || hasFollowOrCert) {
+      const testsBoxH = 64;
+      ensureSpace(doc, testsBoxH + 12, imgBuf);
+      const rowTop = doc.y;
+      const HALF_TESTS = (CONTENT_W - 10) / 2;
+
+      if (recTests.length > 0) {
+        card(doc, MARGIN, rowTop, hasFollowOrCert ? HALF_TESTS : CONTENT_W, testsBoxH, C.slate50, C.slate200);
+        drawBilingualLabel(doc, 'Recommended Tests', 'الفحوصات الموصى بها', MARGIN + 12, rowTop + 10, { fontSize: 9, color: C.slate700, bold: true });
+        doc.font('Helvetica').fontSize(9).fillColor(C.slate700)
+          .text(recTests.join('  •  '), MARGIN + 12, rowTop + 26, { width: (hasFollowOrCert ? HALF_TESTS : CONTENT_W) - 24 });
+      }
+
+      if (hasFollowOrCert) {
+        const rightX = recTests.length > 0 ? MARGIN + HALF_TESTS + 10 : MARGIN;
+        const rightW = recTests.length > 0 ? HALF_TESTS : CONTENT_W;
+        card(doc, rightX, rowTop, rightW, testsBoxH, C.slate50, C.slate200);
+        let fy = rowTop + 10;
+        if (prescription.followUpDays) {
+          drawBilingualLabel(doc, `Follow-up: After ${prescription.followUpDays} days`, `المتابعة: بعد ${prescription.followUpDays} أيام`, rightX + 12, fy, { fontSize: 9, color: C.slate900, bold: true });
+          fy += 16;
+        }
+        if (prescription.medicalCertificate?.issued) {
+          const mc = prescription.medicalCertificate;
+          const mcParts = [];
+          if (mc.restDays) mcParts.push(`Rest: ${mc.restDays} day(s)`);
+          if (mc.fitToResumeDate) mcParts.push(`Fit: ${mc.fitToResumeDate}`);
+          doc.font('Helvetica-Bold').fontSize(8.5).fillColor(C.sky800)
+            .text(`Medical Certificate Issued${mcParts.length ? ` (${mcParts.join(' • ')})` : ''}`, rightX + 12, fy, { width: rightW - 24 });
+        }
+      }
+
+      doc.y = rowTop + testsBoxH + 12;
+      y = doc.y;
+    }
 
     // ─────────────────────────────────────────────────────────────────────────
     // SECTION 7 · Precautions + Diet  (side-by-side)
@@ -485,15 +588,13 @@ class PrescriptionPdfService {
 
     // Precautions card
     card(doc, MARGIN, sectionTop, HALF_W, sideBySideH, C.amber50, C.amber200);
-    doc.font('Helvetica-Bold').fontSize(10).fillColor(C.amber700)
-      .text('Precautions', MARGIN + 12, sectionTop + 10);
+    drawBilingualLabel(doc, 'Precautions', 'الاحتياطات', MARGIN + 12, sectionTop + 10, { fontSize: 10, color: C.amber700, bold: true });
     bulletList(doc, precItems, MARGIN + 12, sectionTop + 28, HALF_W - 24, C.amber700);
 
     // Diet card
     const dietX = MARGIN + HALF_W + 10;
     card(doc, dietX, sectionTop, HALF_W, sideBySideH, C.emerald50, C.emerald200);
-    doc.font('Helvetica-Bold').fontSize(10).fillColor(C.emerald700)
-      .text('Diet Recommendations', dietX + 12, sectionTop + 10);
+    drawBilingualLabel(doc, 'Diet Recommendations', 'التوصيات الغذائية', dietX + 12, sectionTop + 10, { fontSize: 10, color: C.emerald700, bold: true });
     bulletList(doc, dietItems, dietX + 12, sectionTop + 28, HALF_W - 24, C.emerald700);
 
     doc.y = sectionTop + sideBySideH + 16;
@@ -542,7 +643,11 @@ class PrescriptionPdfService {
         }
       }
       doc.font('Helvetica').fontSize(7).fillColor(C.slate500)
-        .text('Scan to Verify', qrX - 8, qrY + qrSize + 4, { width: qrSize + 16, align: 'center' });
+        .text('Scan to Verify', qrX - 12, qrY + qrSize + 4, { width: qrSize + 24, align: 'center' });
+      if (doc._hasArabicFont) {
+        doc.font('Arabic').fontSize(7).fillColor(C.slate500)
+          .text('امسح للتحقق', qrX - 12, qrY + qrSize + 13, { width: qrSize + 24, align: 'center', features: ['rtla', 'arab'] });
+      }
     } catch (qrErr) {
       console.warn('[PrescriptionPdfService] QR render skipped:', qrErr.message);
     }
@@ -564,6 +669,12 @@ class PrescriptionPdfService {
         sigLineY + 6,
         { width: CONTENT_W, align: 'right' }
       );
+    doc.font('Helvetica').fontSize(7).fillColor(C.slate500)
+      .text('Digitally facilitated through DoctorNow', MARGIN, sigLineY + 22, { width: CONTENT_W, align: 'right' });
+    if (doc._hasArabicFont) {
+      doc.font('Arabic').fontSize(7).fillColor(C.slate500)
+        .text('مُيسَّر رقمياً عبر DoctorNow', MARGIN, sigLineY + 31, { width: CONTENT_W, align: 'right', features: ['rtla', 'arab'] });
+    }
   }
 
   async generateMedicalCertificate(documentModel, certificate = {}) {
@@ -658,20 +769,30 @@ function _drawMedCard(doc, med, x, y, w, h, idx) {
   const nameX = x + 44;
   const nameW = w - 54;
 
-  const nameStr = `${med.name}${med.strength ? ' ' + med.strength : ''}`.trim();
-  doc.font('Helvetica-Bold').fontSize(10).fillColor(C.slate900)
-    .text(nameStr, nameX, y + 10, { width: nameW, lineBreak: false });
+  const nameStr = `${med.name}${med.strength ? ' ' + med.strength : ''}${med.type ? ` (${med.type})` : ''}`.trim();
+  doc.font('Helvetica-Bold').fontSize(9.5);
+  const nameH = doc.heightOfString(nameStr, { width: nameW });
+  doc.fillColor(C.slate900).text(nameStr, nameX, y + 9, { width: nameW });
 
   if (isControlled) {
-    const badgeX = nameX + doc.widthOfString(nameStr, { fontSize: 10 }) + 6;
-    pill(doc, badgeX, y + 9, '🔒 Controlled', C.amber50, C.amber200, C.amber700);
+    const badgeX = nameX + Math.min(doc.widthOfString(nameStr), nameW - 60) + 6;
+    pill(doc, badgeX, y + 8, 'Controlled', C.amber50, C.amber200, C.amber700);
   }
 
+  const routePart = med.route ? `${med.route} • ` : '';
   const timingPart = med.timing ? ` • ${med.timing}` : '';
   const qtyPart = med.totalQuantity ? ` • Qty: ${med.totalQuantity}` : '';
-  const detail = `${rv(med.dosage)} • ${rv(med.frequency)}${timingPart} • ${rv(med.duration)}${qtyPart}`;
-  doc.font('Helvetica').fontSize(9).fillColor(C.slate600)
-    .text(detail, nameX, y + 26, { width: nameW });
+  const detail = `${routePart}${rv(med.dosage)} • ${rv(med.frequency)}${timingPart} • ${rv(med.duration)}${qtyPart}`;
+  const detailY = y + 9 + nameH + 3;
+  doc.font('Helvetica').fontSize(8.5);
+  const detailH = doc.heightOfString(detail, { width: nameW });
+  doc.fillColor(C.slate600).text(detail, nameX, detailY, { width: nameW });
+
+  if (med.instructions) {
+    const instY = detailY + detailH + 3;
+    doc.font('Helvetica-Oblique').fontSize(8).fillColor(C.slate500)
+      .text(med.instructions, nameX, instY, { width: nameW, height: Math.max(10, y + h - instY - 4), ellipsis: true });
+  }
 
   doc.fillColor(C.slate900);
 }

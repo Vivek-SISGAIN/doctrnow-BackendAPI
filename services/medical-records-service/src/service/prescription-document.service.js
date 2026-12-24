@@ -1,7 +1,10 @@
 const prisma = require('../prisma/prisma');
 
 const API_GATEWAY_URL = process.env.API_GATEWAY_URL || 'http://localhost:8080/api/v1';
-const INTERNAL_SERVICE_KEY = process.env.INTERNAL_SERVICE_KEY;
+const INTERNAL_SERVICE_KEY =
+  process.env.INTERNAL_SERVICE_KEY ||
+  process.env.INTERNAL_SERVICE_SECRET ||
+  process.env.INTERNAL_SECRET;
 
 const DEFAULT_FACILITY = {
   name: 'DoctrNow Medical Center',
@@ -26,7 +29,9 @@ async function fetchJson(url) {
       method: 'GET',
       headers: { 
         'Content-Type': 'application/json',
-        'x-internal-service-key': INTERNAL_SERVICE_KEY
+        ...(INTERNAL_SERVICE_KEY
+          ? { 'x-internal-service-key': INTERNAL_SERVICE_KEY, 'x-internal-secret': INTERNAL_SERVICE_KEY }
+          : {}),
       },
     });
 
@@ -131,15 +136,24 @@ class PrescriptionDocumentService {
         consultationDate: prescription.createdAt,
         consultationTime: prescription.createdAt,
         diagnosis: prescription.diagnosis || '',
+        icd10Code: prescription.icd10Code || undefined,
+        secondaryDiagnoses: prescription.secondaryDiagnoses || [],
+        recommendedTests: prescription.recommendedTests || [],
+        followUpDays: prescription.followUpDays ?? undefined,
+        medicalCertificate: prescription.medicalCertificate || undefined,
         lifecycle: String(prescription.lifecycle || 'DRAFT').toLowerCase(),
         signedAt: prescription.signedAt,
         sentAt: prescription.sentAt,
         medications: (prescription.medications || []).map((medication) => ({
           name: medication.name,
           strength: medication.strength,
+          type: medication.type || undefined,
+          route: medication.route || undefined,
           dosage: medication.dosage,
           frequency: medication.frequency,
+          timing: medication.timing || undefined,
           duration: medication.duration,
+          totalQuantity: medication.totalQuantity ?? undefined,
           isControlled: Boolean(medication.isControlled),
           instructions: medication.instructions || undefined,
         })),
@@ -212,10 +226,13 @@ class PrescriptionDocumentService {
             preCallNotes: healthDetails.preCallNotes || healthDetails.notes || undefined,
           }
         : undefined,
-      notes: (consultationNotes || [])
-        .map((note) => note.content)
-        .filter(Boolean)
-        .join('\n\n') || undefined,
+      notes:
+        prescription.clinicalNotes ||
+        (consultationNotes || [])
+          .map((note) => note.content)
+          .filter(Boolean)
+          .join('\n\n') ||
+        undefined,
     };
   }
 }

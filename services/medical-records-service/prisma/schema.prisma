@@ -62,6 +62,7 @@ model PrescriptionMedication {
   interactionOverrideNote String?
   isControlled            Boolean  @default(false)
   type                    String? // e.g., "Tablet", "Capsule", "Syrup"
+  route                   String? // e.g., "Oral", "Topical", "Inhalation"
   instructions            String?
   createdAt               DateTime @default(now())
 
@@ -191,9 +192,14 @@ model Medication {
   standardDosages    String[] @default([])
   formsAndStrengths  Json
   interactingClasses String[] @default([])
-  isControlled       Boolean  @default(false)
-  isDiscontinued     Boolean  @default(false)
-  sourceVersion      String?
+  isControlled          Boolean  @default(false)
+  isDiscontinued        Boolean  @default(false)
+  edeReference          String?
+  ddcCode               String?
+  ddscCode              String?
+  routeOfAdministration String?
+  restrictionReason     String?
+  sourceVersion         String?
   syncedAt           DateTime @default(now())
   createdAt          DateTime @default(now())
   updatedAt          DateTime @updatedAt

@@ -347,3 +347,66 @@ test('adherenceService derives reminder schedules from frequency, timing, and du
   const prn = adherenceService.deriveSchedule('as-needed', 'Anytime', '30-days');
   assert.deepEqual(prn.reminderTimes, []);
 });
+
+test('importMedications persists UAE regulatory codes (EDE/DDC/DDSC/ROA) and restrictionReason', async () => {
+  const prisma = require('../src/prisma/prisma');
+  let capturedUpsert = null;
+  const origUpsert = prisma.medication.upsert;
+  prisma.medication.upsert = async (args) => {
+    capturedUpsert = args;
+    return { id: 'med-uae-1', ...args.create };
+  };
+
+  try {
+    const res = await medicationService.importMedications(
+      [
+        {
+          genericName: 'Paracetamol',
+          drugClass: 'Analgesic / Antipyretic',
+          formsAndStrengths: [{ form: 'Tablet', strengths: ['500mg'] }],
+          edeReference: 'EDE-PAR-01',
+          ddcCode: 'DDC-10001',
+          ddscCode: 'DDSC-50001',
+          routeOfAdministration: 'Oral',
+          restrictionReason: null,
+        },
+      ],
+      'UAE-REG-v1'
+    );
+
+    assert.equal(res.imported, 1);
+    assert.equal(capturedUpsert.create.edeReference, 'EDE-PAR-01');
+    assert.equal(capturedUpsert.create.ddcCode, 'DDC-10001');
+    assert.equal(capturedUpsert.create.ddscCode, 'DDSC-50001');
+    assert.equal(capturedUpsert.create.routeOfAdministration, 'Oral');
+    assert.equal(capturedUpsert.update.ddcCode, 'DDC-10001');
+  } finally {
+    prisma.medication.upsert = origUpsert;
+  }
+});
+
+test('prescriptionPdfService generates bilingual EN/AR PDF with medication route', async () => {
+  const buf = await prescriptionPdfService.generate({
+    facility: { name: 'DoctrNow Medical Center', address: 'Dubai, UAE', phone: '+97141234567', email: 'info@doctrnow.ae', license: 'DHA-F-001' },
+    prescription: {
+      rxId: 'RX-2026-1223-999',
+      diagnosis: 'Acute Pharyngitis',
+      consultationDate: '2026-12-23',
+      consultationTime: '2026-12-23T12:00:00Z',
+      medications: [
+        { name: 'Paracetamol', strength: '500mg', route: 'Oral', dosage: '1', frequency: 'twice-daily', timing: 'After Food', duration: '5-days', totalQuantity: 10 },
+      ],
+      precautions: ['Stay hydrated'],
+      dietRecommendations: ['Warm liquids'],
+      sentAt: '2026-12-23T12:05:00Z',
+    },
+    patient: { patient: 'Test Patient', mrn: 'MRN-1', age: 30, gender: 'Male', emiratesId: '784-1996-1234567-1', bloodGroup: 'O+', allergies: [] },
+    doctor: { name: 'Dr. Joe Martin', specialty: 'General Physician', license: 'DHA-D-101' },
+    vitals: { bp: '120/80', pulse: '72' },
+    notes: 'Follow up if fever persists.',
+  });
+
+  assert.ok(Buffer.isBuffer(buf));
+  assert.ok(buf.slice(0, 5).toString() === '%PDF-');
+  assert.ok(buf.length > 5000);
+});

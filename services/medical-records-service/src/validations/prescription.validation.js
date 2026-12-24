@@ -13,6 +13,7 @@ const medicationSchema = Joi.object({
   interactionOverrideNote: Joi.string().max(500).allow(null, '').optional(),
   isControlled: Joi.boolean().optional(),
   type: Joi.string().allow(null, '').optional(),
+  route: Joi.string().max(100).allow(null, '').optional(),
   instructions: Joi.string().allow(null, '').optional(),
 });
 
