@@ -1,9 +1,12 @@
 import { Router } from 'express';
 import { asyncHandler } from '../utils';
 import doctorController from '../controllers/doctor.controller';
+import { exportDoctors } from '../controllers/doctorExport.controller';
 import { createDoctorUpload, doctorDocumentsUpload } from '../middlewares/upload.middleware';
 
 const router = Router();
+
+router.post('/export', asyncHandler(exportDoctors));
 
 /**
  * @swagger

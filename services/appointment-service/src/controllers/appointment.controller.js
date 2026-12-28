@@ -8,6 +8,7 @@ const axios = require("axios");
 const { requireHospitalModule } = require("../utils/requireHospitalModule");
 
 const { buildAppointmentCsv } = require("../service/appointmentExport.service");
+const { buildPatientCsv } = require("../service/patientExport.service");
 
 const baseUrl = process.env.BASE_URL;
 const INTERNAL_SECRET = process.env.INTERNAL_SECRET || '';
@@ -385,6 +386,27 @@ const exportAppointments = asyncHandler(async (req, res) => {
   });
 
   const filename = `appointments-${new Date().toISOString().slice(0, 10)}.csv`;
+  res.set("Cache-Control", "no-store").attachment(filename).type("text/csv").send(csv);
+});
+
+const exportHospitalPatients = asyncHandler(async (req, res) => {
+  const hospitalId = await requireHospitalModule(req, res, "patients");
+  if (!hospitalId) return;
+
+  const { filters, fields } = req.body;
+  if (filters.startDate && filters.endDate &&
+      new Date(filters.startDate) > new Date(filters.endDate)) {
+    throw ApiError.badRequest("Start date must be on or before end date.");
+  }
+
+  const csv = await buildPatientCsv({
+    fields,
+    patients: await appointmentService.getAllHospitalPatientIds(hospitalId),
+    filters,
+    findProfiles: (ids) => loadAppointmentProfiles(ids, "patients", req.headers.authorization),
+  });
+
+  const filename = `patients-${new Date().toISOString().slice(0, 10)}.csv`;
   res.set("Cache-Control", "no-store").attachment(filename).type("text/csv").send(csv);
 });
 
@@ -973,6 +995,7 @@ const getHospitalPatientSummary = asyncHandler(async (req, res) => {
 
 module.exports = {
   exportAppointments,
+  exportHospitalPatients,
   getHospitalPatientSummary,
   getHospitalConsultationSummary,
   getHospitalConsultationTrends,

@@ -62,11 +62,47 @@ export class HospitalAdminController {
     return this.proxyRequest(req, res);
   }
 
+  @Get('reports/patients/summary')
+  @Roles(UserRole.HOSPITAL_ADMIN)
+  async proxyPatientReport(@Req() req: Request, @Res() res: Response): Promise<void> {
+    return this.proxyRequest(req, res);
+  }
+
+  @Get('reports/financial/summary')
+  @Roles(UserRole.HOSPITAL_ADMIN)
+  async proxyFinancialReport(@Req() req: Request, @Res() res: Response): Promise<void> {
+    return this.proxyRequest(req, res);
+  }
+
+  @Get(['reports/doctors/roster', 'reports/doctors/activity', 'reports/doctors/rows', 'reports/doctors/options'])
+  @Roles(UserRole.HOSPITAL_ADMIN)
+  async proxyDoctorReport(@Req() req: Request, @Res() res: Response): Promise<void> {
+    return this.proxyRequest(req, res);
+  }
+
   /** Subpaths: /api/v1/hospital/health-services, /api/v1/hospital/doctors, etc. */
   @Get('*')
   @Roles(UserRole.PATIENT, UserRole.DOCTOR, UserRole.HOSPITAL_ADMIN, UserRole.SUPER_ADMIN)
   async proxyRequestGet(@Req() req: Request, @Res() res: Response): Promise<void> {
     return this.proxyRequest(req, res);
+  }
+
+  @Post('doctors/export')
+  @Roles(UserRole.HOSPITAL_ADMIN)
+  async proxyDoctorExport(@Req() req: Request, @Res() res: Response): Promise<void> {
+    return this.proxyRequest(req, res, true);
+  }
+
+  @Post('reports/doctors/export')
+  @Roles(UserRole.HOSPITAL_ADMIN)
+  async proxyDoctorActivityExport(@Req() req: Request, @Res() res: Response): Promise<void> {
+    return this.proxyRequest(req, res, true);
+  }
+
+  @Post('reports/financial/export')
+  @Roles(UserRole.HOSPITAL_ADMIN)
+  async proxyFinancialReportExport(@Req() req: Request, @Res() res: Response): Promise<void> {
+    return this.proxyRequest(req, res, true);
   }
 
   @Post('*')
@@ -93,7 +129,7 @@ export class HospitalAdminController {
     return this.proxyRequest(req, res);
   }
 
-  private async proxyRequest(@Req() req: Request, @Res() res: Response): Promise<void> {
+  private async proxyRequest(req: Request, res: Response, csvExport = false): Promise<void> {
     const correlationId =
       (req.headers['x-correlation-id'] as string) ||
       ((req as any).id as string) ||
@@ -120,6 +156,19 @@ export class HospitalAdminController {
         tenantId: user?.tenantId,
       });
 
+      const contentType = response.headers['content-type'];
+      if (csvExport && response.status === 200 &&
+          typeof contentType === 'string' && contentType.startsWith('text/csv')) {
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition');
+        res.setHeader('Content-Type', contentType);
+        const disposition = response.headers['content-disposition'];
+        if (typeof disposition === 'string') res.setHeader('Content-Disposition', disposition);
+        // Axios decodes the CSV as text and can remove the UTF-8 BOM.
+        const csv = `\uFEFF${response.data.replace(/^\uFEFF/, '')}`;
+        res.status(response.status).send(csv);
+        return;
+      }
       res.status(response.status).json(response.data);
     } catch (error: any) {
       const status = error.status || HttpStatus.INTERNAL_SERVER_ERROR;

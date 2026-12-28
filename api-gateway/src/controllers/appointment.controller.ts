@@ -4,6 +4,12 @@ import { Request, Response } from 'express';
 import { HttpProxyService } from '../http-proxy/http-proxy.service';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { SkipThrottle } from '@nestjs/throttler';
+
+const CSV_EXPORT_PATHS = [
+  '/api/appointments/hospital/export',
+  '/api/appointments/hospital/patients/export',
+];
+
 /**
  * Appointment Controller
  * Routes: /api/v1/appointments/*
@@ -54,7 +60,7 @@ export class AppointmentController {
         tenantId: user?.tenantId,
       });
 
-      if (path === '/api/appointments/hospital/export') {
+      if (CSV_EXPORT_PATHS.includes(path)) {
         res.setHeader('Cache-Control', 'no-store');
         res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition');
         const contentType = response.headers['content-type'];

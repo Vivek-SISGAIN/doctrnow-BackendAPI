@@ -1,4 +1,5 @@
 const Joi = require('joi');
+const { DIRECTORY_FIELDS } = require('../service/patientExport.service');
 
 const createAppointmentSchema = Joi.object({
   patientId: Joi.string().uuid().required()
@@ -112,8 +113,18 @@ const exportAppointmentsSchema = Joi.alternatives().try(
   }),
 );
 
+const exportPatientsSchema = Joi.object({
+  fields: Joi.array().items(Joi.string().valid(...DIRECTORY_FIELDS)).unique().min(1).max(DIRECTORY_FIELDS.length),
+  filters: Joi.object({
+    search: Joi.string().trim().max(128),
+    startDate: exportDate,
+    endDate: exportDate,
+  }).required(),
+});
+
 module.exports = {
   exportAppointmentsSchema,
+  exportPatientsSchema,
   createAppointmentSchema,
   updateAppointmentSchema,
   rescheduleAppointmentSchema,

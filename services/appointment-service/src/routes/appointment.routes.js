@@ -7,6 +7,7 @@ const {
   createAppointment,
   updateAppointment,
   exportAppointments,
+  exportHospitalPatients,
   cancelAppointment,
   previewCancellation,
   rescheduleAppointment,
@@ -27,6 +28,7 @@ const {
   createAppointmentSchema,
   updateAppointmentSchema,
   exportAppointmentsSchema,
+  exportPatientsSchema,
   rescheduleAppointmentSchema,
   cancelAppointmentSchema,
 } = require("../validations/appointment.validation");
@@ -112,6 +114,7 @@ router.get("/stats/doctor/:doctorId", getDoctorAppointmentStats);
 
 /** GET /api/appointments/hospital/summary - must be before /:id to avoid matching as id */
 router.post("/hospital/export", validate(exportAppointmentsSchema), exportAppointments);
+router.post("/hospital/patients/export", validate(exportPatientsSchema), exportHospitalPatients);
 router.get("/hospital/summary", getHospitalConsultationSummary);
 router.get("/hospital/trends", getHospitalConsultationTrends);
 router.get("/hospital/patient-summary", getHospitalPatientSummary);

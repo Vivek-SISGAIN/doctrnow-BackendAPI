@@ -7,8 +7,10 @@ import {
   Body,
   Headers,
   Req,
+  Res,
   UseGuards,
   UnauthorizedException,
+  UnprocessableEntityException,
   BadRequestException,
   ForbiddenException,
   BadGatewayException,
@@ -16,7 +18,14 @@ import {
   HttpCode,
 } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
+import type { Response } from 'express';
 import { AuditLog } from '../models/AuditLog';
+import {
+  AUDIT_EXPORT_LIMIT,
+  auditExportFilename,
+  buildAuditCsv,
+  resolveAuditExportColumns,
+} from '../services/auditExport';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { Roles, UserRole } from '../common/decorators/roles.decorator';
 import { publishBusinessAuditEvent } from '../services/auditPublisher';
@@ -24,6 +33,34 @@ import { SkipThrottle } from '@nestjs/throttler';
 import * as jwt from 'jsonwebtoken';
 import { HttpProxyService } from '../http-proxy/http-proxy.service';
 import { findRecentActivity, MODULES } from '../services/recentActivity';
+
+interface AuditLogFilters {
+  hospitalId?: string;
+  entityType?: string;
+  actionType?: string;
+  actionPerformed?: string;
+  userId?: string;
+  performedByUserId?: string;
+  path?: string;
+  method?: string;
+  statusCode?: number | string;
+  startDate?: string;
+  endDate?: string;
+  search?: string;
+}
+
+/** Search text is matched literally, not as a regular expression. */
+function escapeRegex(text: string): string {
+  return String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function toIsoDate(value: string, name: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    throw new BadRequestException(`${name} must be a valid date`);
+  }
+  return date.toISOString();
+}
 
 @ApiTags('audit')
 @Controller('audit')
@@ -92,6 +129,104 @@ export class AuditController {
     @Query('page') page: string = '1',
     @Query('limit') limit: string = '10',
   ) {
+    const query = this.buildAuditLogQuery(req, {
+      hospitalId, entityType, actionType, actionPerformed, userId, performedByUserId,
+      path, method, statusCode, startDate, endDate, search,
+    });
+
+    const pageNum = Math.max(1, parseInt(page, 10) || 1);
+    const limitNum = Math.max(1, Math.min(100, parseInt(limit, 10) || 10));
+    const skip = (pageNum - 1) * limitNum;
+
+    const [logs, total] = await Promise.all([
+      AuditLog.find(query)
+        .sort({ timestamp: -1 })
+        .skip(skip)
+        .limit(limitNum)
+        .exec(),
+      AuditLog.countDocuments(query).exec(),
+    ]);
+
+    return {
+      data: logs,
+      meta: {
+        total,
+        page: pageNum,
+        limit: limitNum,
+        totalPages: Math.ceil(total / limitNum) || 1,
+      },
+    };
+  }
+
+  @Get('logs/:eventId')
+  @ApiBearerAuth('JWT-auth')
+  @UseGuards(JwtAuthGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.HOSPITAL_ADMIN)
+  @ApiOperation({ summary: 'Get a single audit log entry by eventId' })
+  async getAuditLogById(@Param('eventId') eventId: string) {
+    const log = await AuditLog.findOne({ eventId }).exec();
+    if (!log) {
+      return { message: 'Audit log not found' };
+    }
+    return log;
+  }
+
+  /**
+   * CSV export of audit logs. scope "loaded" exports the given event ids (the rows on the
+   * portal's current page); scope "all" exports every row matching the list filters.
+   * Both use the same hospital scoping as GET /logs.
+   */
+  @Post('logs/export')
+  @ApiBearerAuth('JWT-auth')
+  @UseGuards(JwtAuthGuard)
+  @Roles(UserRole.SUPER_ADMIN, UserRole.HOSPITAL_ADMIN)
+  @ApiOperation({ summary: 'Export audit logs as CSV for the loaded rows or all matching rows' })
+  async exportAuditLogs(@Req() req: any, @Res() res: Response, @Body() body: any) {
+    const scope = body?.scope;
+    let query: any;
+
+    if (scope === 'loaded') {
+      const ids = body.eventIds;
+      if (
+        !Array.isArray(ids) ||
+        ids.length === 0 ||
+        ids.length > 100 ||
+        !ids.every((id: unknown) => typeof id === 'string' && id.length > 0 && id.length <= 64)
+      ) {
+        throw new BadRequestException('eventIds must list 1 to 100 audit event ids');
+      }
+      query = { ...this.buildAuditLogQuery(req, {}), eventId: { $in: ids } };
+    } else if (scope === 'all') {
+      query = this.buildAuditLogQuery(req, body.filters ?? {});
+    } else {
+      throw new BadRequestException("scope must be 'loaded' or 'all'");
+    }
+
+    const columns = resolveAuditExportColumns(body.fields);
+    const logs = await AuditLog.find(query)
+      .sort({ timestamp: -1 })
+      .limit(AUDIT_EXPORT_LIMIT + 1)
+      .lean()
+      .exec();
+    if (logs.length > AUDIT_EXPORT_LIMIT) {
+      throw new UnprocessableEntityException(
+        `More than ${AUDIT_EXPORT_LIMIT.toLocaleString('en-US')} audit events match. Narrow your filters and try again.`,
+      );
+    }
+
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${auditExportFilename()}"`);
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition');
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(HttpStatus.OK).send(buildAuditCsv(logs, columns));
+  }
+
+  /** Scope and filters shared by the audit list and export. Requester scope never comes from the body. */
+  private buildAuditLogQuery(req: any, filters: AuditLogFilters): any {
+    const {
+      hospitalId, entityType, actionType, actionPerformed, userId, performedByUserId,
+      path, method, statusCode, startDate, endDate, search,
+    } = filters;
     const query: any = {
       action: { $nin: ['HTTP_REQUEST', 'HTTP_RESPONSE'] },
     };
@@ -131,7 +266,7 @@ export class AuditController {
     }
 
     if (actionPerformed) {
-      query.actionPerformed = new RegExp(actionPerformed, 'i');
+      query.actionPerformed = new RegExp(escapeRegex(actionPerformed), 'i');
     }
 
     const effectiveUserId = performedByUserId || userId;
@@ -143,7 +278,7 @@ export class AuditController {
     }
 
     if (path) {
-      query.path = new RegExp(path, 'i');
+      query.path = new RegExp(escapeRegex(path), 'i');
     }
 
     if (method) {
@@ -156,12 +291,12 @@ export class AuditController {
 
     if (startDate || endDate) {
       query.timestamp = {};
-      if (startDate) query.timestamp.$gte = new Date(startDate).toISOString();
-      if (endDate) query.timestamp.$lte = new Date(endDate).toISOString();
+      if (startDate) query.timestamp.$gte = toIsoDate(startDate, 'startDate');
+      if (endDate) query.timestamp.$lte = toIsoDate(endDate, 'endDate');
     }
 
     if (search) {
-      const searchRegex = new RegExp(search, 'i');
+      const searchRegex = new RegExp(escapeRegex(search), 'i');
       query.$or = [
         ...(query.$or || []),
         { actionPerformed: searchRegex },
@@ -179,43 +314,7 @@ export class AuditController {
       ];
     }
 
-    const pageNum = Math.max(1, parseInt(page, 10) || 1);
-    const limitNum = Math.max(1, Math.min(100, parseInt(limit, 10) || 10));
-    const skip = (pageNum - 1) * limitNum;
-
-    console.log('[AuditController] requesterRole:', requesterRole, 'requesterHospitalId:', requesterHospitalId, 'constructed query:', JSON.stringify(query));
-
-    const [logs, total] = await Promise.all([
-      AuditLog.find(query)
-        .sort({ timestamp: -1 })
-        .skip(skip)
-        .limit(limitNum)
-        .exec(),
-      AuditLog.countDocuments(query).exec(),
-    ]);
-
-    return {
-      data: logs,
-      meta: {
-        total,
-        page: pageNum,
-        limit: limitNum,
-        totalPages: Math.ceil(total / limitNum) || 1,
-      },
-    };
-  }
-
-  @Get('logs/:eventId')
-  @ApiBearerAuth('JWT-auth')
-  @UseGuards(JwtAuthGuard)
-  @Roles(UserRole.SUPER_ADMIN, UserRole.HOSPITAL_ADMIN)
-  @ApiOperation({ summary: 'Get a single audit log entry by eventId' })
-  async getAuditLogById(@Param('eventId') eventId: string) {
-    const log = await AuditLog.findOne({ eventId }).exec();
-    if (!log) {
-      return { message: 'Audit log not found' };
-    }
-    return log;
+    return query;
   }
 
   @Post('events/internal')

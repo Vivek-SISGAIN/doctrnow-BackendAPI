@@ -5,6 +5,7 @@ const { internalAuth } = require('../middleware/internalAuth');
 const { reconcileStuckCheckouts, reconcileStuckRefunds } = require('../jobs/reconcileStuckCheckouts');
 const { generateDueCommissionInvoices } = require('../jobs/generateCommissionInvoices');
 const insuranceVerificationService = require('../services/insuranceVerification.service');
+const { getFinancialReportSummary } = require('../services/financialReport.service');
 
 const router = express.Router();
 
@@ -62,6 +63,22 @@ router.post('/insurance/appointment/:appointmentId/recheck', async (req, res, ne
     );
     res.status(200).json({ success: true, data: result });
   } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * POST /internal/financial-reports/summary
+ * Protected by internalAuth (x-internal-sig header)
+ */
+router.post('/financial-reports/summary', async (req, res, next) => {
+  try {
+    const data = await getFinancialReportSummary(req.body || {});
+    res.status(200).json({ success: true, data });
+  } catch (err) {
+    if (err.statusCode === 400) {
+      return res.status(400).json({ success: false, code: err.code, message: err.message });
+    }
     next(err);
   }
 });
