@@ -28,6 +28,7 @@ model Consultation {
   doctorAuthId      String?
   rating            Int?              // 1-5, nullable until reviewed
   comment           String?           // optional review comment
+  reviewDetails     Json?             // 5-criteria breakdown & quick MCQ tags
   isAnonymous       Boolean           @default(false)
   reviewedAt        DateTime?         // null if not yet reviewed
   createdAt         DateTime          @default(now())

@@ -3,6 +3,7 @@ const router = express.Router();
 const {
   getAllAppointments,
   getAppointmentById,
+  exportAppointmentIcs,
   getDoctorAppointmentStats,
   createAppointment,
   updateAppointment,
@@ -385,6 +386,7 @@ router.post("/mark-missed-no-shows", markMissedAsNoShow);
  *       200:
  *         description: Appointment marked as no-show
  */
+router.get("/:id/ics", exportAppointmentIcs);
 router.post("/:id/no-show", markNoShow);
 
 router.get("/:hospitalId/hospitals", getHospitalPatients);

@@ -441,7 +441,7 @@ describe('Hospital verification queue date filters', () => {
     const itemQuery = findMany.mock.calls[0].arguments[0];
     assert.deepEqual(itemQuery, {
       where: { hospitalId: 'hospital-1', status, createdAt: { gte: createdAtFrom, lt: createdAtBefore } },
-      orderBy: [{ slaDueAt: 'asc' }, { createdAt: 'desc' }],
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       skip: 1,
       take: 1,
     });
@@ -476,7 +476,7 @@ describe('Hospital verification queue date filters', () => {
       const itemQuery = findMany.mock.calls[index].arguments[0];
       assert.deepEqual(itemQuery, {
         where: predicate ? { hospitalId: 'hospital-1', createdAt: predicate } : { hospitalId: 'hospital-1' },
-        orderBy: [{ slaDueAt: 'asc' }, { createdAt: 'desc' }],
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
         skip: 0,
         take: 20,
       });

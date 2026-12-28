@@ -9,6 +9,8 @@ const { requireHospitalModule } = require("../utils/requireHospitalModule");
 
 const { buildAppointmentCsv } = require("../service/appointmentExport.service");
 const { buildPatientCsv } = require("../service/patientExport.service");
+const { calculateAgeYears, isPediatricSpecialty } = require("../utils/pediatricEligibility");
+const { buildAppointmentIcs } = require("../utils/icsBuilder");
 
 const baseUrl = process.env.BASE_URL;
 const INTERNAL_SECRET = process.env.INTERNAL_SECRET || '';
@@ -474,6 +476,49 @@ const getAppointmentById = asyncHandler(async (req, res) => {
 });
 
 const createAppointment = asyncHandler(async (req, res) => {
+  // Enforce pediatric (<18) specialist restriction when profile-service is reachable
+  const authHeader = req.headers.authorization;
+  if (authHeader && baseUrl && req.body?.doctorId && req.body?.patientId) {
+    try {
+      const doctorMap = await fetchProfilesBulk(
+        [req.body.doctorId],
+        `${baseUrl}profiles/doctors/bulk`,
+        authHeader,
+        "doctor",
+      );
+      const doctor = doctorMap[req.body.doctorId] || null;
+
+      let subjectDob = null;
+      if (req.body.familyMemberId) {
+        const fmRes = await axios
+          .get(`${baseUrl}profiles/family-members/${req.body.familyMemberId}`, {
+            headers: { Authorization: authHeader },
+            timeout: 5000,
+          })
+          .catch(() => null);
+        subjectDob = fmRes?.data?.data?.dateOfBirth || fmRes?.data?.dateOfBirth || null;
+      } else {
+        const patientMap = await fetchProfilesBulk(
+          [req.body.patientId],
+          `${baseUrl}profiles/patients/bulk`,
+          authHeader,
+          "patient",
+        );
+        subjectDob = patientMap[req.body.patientId]?.dateOfBirth || null;
+      }
+
+      const age = calculateAgeYears(subjectDob);
+      if (age !== null && age < 18 && doctor && !isPediatricSpecialty(doctor)) {
+        throw ApiError.badRequest(
+          "Patients under 18 years old can only book appointments with pediatric specialists.",
+        );
+      }
+    } catch (err) {
+      if (err instanceof ApiError) throw err;
+      console.warn("[appointments] Pediatric eligibility check skipped:", err.message);
+    }
+  }
+
   const appointment = await appointmentService.create(req.body);
   const actor = extractActor(req);
 
@@ -993,9 +1038,37 @@ const getHospitalPatientSummary = asyncHandler(async (req, res) => {
   res.status(200).json({ success: true, data: await getPatientSummary(hospitalId) });
 });
 
+/** GET /api/appointments/:id/ics */
+const exportAppointmentIcs = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  const appointment = await appointmentService.findById(id);
+  if (!appointment) {
+    throw ApiError.notFound("Appointment not found");
+  }
+
+  let doctor = null;
+  const authHeader = req.headers.authorization;
+  if (authHeader && baseUrl && appointment.doctorId) {
+    const doctorMap = await fetchProfilesBulk(
+      [appointment.doctorId],
+      `${baseUrl}profiles/doctors/bulk`,
+      authHeader,
+      "doctor",
+    );
+    doctor = doctorMap[appointment.doctorId] || null;
+  }
+
+  const icsContent = buildAppointmentIcs(appointment, doctor);
+  res.setHeader("Content-Type", "text/calendar; charset=utf-8");
+  res.setHeader("Content-Disposition", `attachment; filename="doctornow-appointment-${id}.ics"`);
+  res.setHeader("Cache-Control", "no-store");
+  res.status(200).send(icsContent);
+});
+
 module.exports = {
   exportAppointments,
   exportHospitalPatients,
+  exportAppointmentIcs,
   getHospitalPatientSummary,
   getHospitalConsultationSummary,
   getHospitalConsultationTrends,

@@ -586,21 +586,51 @@ const submitReview = asyncHandler(async (req, res) => {
     return res.status(410).json({ success: false, message: 'Feedback closes 24 hours after the consultation.' });
   }
 
-  const { rating, comment, isAnonymous } = req.body || {};
+  const { rating, comment, isAnonymous, criteria, tags } = req.body || {};
+
+  // Compute overall rating from 5-criteria breakdown if explicit rating wasn't supplied
+  let resolvedRating = rating !== undefined && rating !== null ? parseInt(rating, 10) : null;
+  if (resolvedRating === null && criteria && typeof criteria === 'object') {
+    const scores = Object.values(criteria)
+      .map((v) => Number(v))
+      .filter((v) => Number.isFinite(v) && v >= 1 && v <= 5);
+    if (scores.length > 0) {
+      resolvedRating = Math.round(scores.reduce((sum, v) => sum + v, 0) / scores.length);
+    }
+  }
 
   // Validate rating if provided
-  if (rating !== undefined && rating !== null) {
-    const ratingNum = parseInt(rating, 10);
-    if (!Number.isInteger(ratingNum) || ratingNum < 1 || ratingNum > 5) {
+  if (resolvedRating !== null) {
+    if (!Number.isInteger(resolvedRating) || resolvedRating < 1 || resolvedRating > 5) {
       return res.status(400).json({ success: false, message: 'Rating must be an integer between 1 and 5.' });
     }
   }
 
+  const sanitizedCriteria =
+    criteria && typeof criteria === 'object'
+      ? Object.fromEntries(
+          Object.entries(criteria)
+            .filter(([, v]) => Number.isInteger(Number(v)) && Number(v) >= 1 && Number(v) <= 5)
+            .map(([k, v]) => [k, Number(v)]),
+        )
+      : null;
+  const sanitizedTags = Array.isArray(tags)
+    ? tags.filter((t) => typeof t === 'string' && t.trim().length > 0).slice(0, 10)
+    : null;
+  const reviewDetails =
+    sanitizedCriteria || sanitizedTags
+      ? {
+          ...(sanitizedCriteria ? { criteria: sanitizedCriteria } : {}),
+          ...(sanitizedTags ? { tags: sanitizedTags } : {}),
+        }
+      : undefined;
+
   const result = await prisma.consultation.updateMany({
     where: { id: consultationId, status: 'COMPLETED', reviewedAt: null, endedAt: { gt: cutoff } },
     data: {
-      rating: rating !== undefined && rating !== null ? parseInt(rating, 10) : null,
+      rating: resolvedRating,
       comment: comment ?? null,
+      ...(reviewDetails !== undefined ? { reviewDetails } : {}),
       isAnonymous: isAnonymous ?? false,
       reviewedAt,
     }
@@ -641,12 +671,38 @@ const getDoctorRating = asyncHandler(async (req, res) => {
     ? Math.round(aggregate._avg.rating * 10) / 10
     : 0;
 
+  // Aggregate 5-criteria averages when reviewDetails.criteria is present
+  const detailedRows = await prisma.consultation.findMany({
+    where: { doctorId, rating: { not: null }, reviewDetails: { not: null } },
+    select: { reviewDetails: true },
+  });
+  const criteriaTotals = {};
+  const criteriaCounts = {};
+  for (const row of detailedRows) {
+    const crit = row.reviewDetails?.criteria;
+    if (crit && typeof crit === 'object') {
+      for (const [key, val] of Object.entries(crit)) {
+        const num = Number(val);
+        if (Number.isFinite(num) && num >= 1 && num <= 5) {
+          criteriaTotals[key] = (criteriaTotals[key] || 0) + num;
+          criteriaCounts[key] = (criteriaCounts[key] || 0) + 1;
+        }
+      }
+    }
+  }
+  const criteriaAverages = {};
+  for (const key of Object.keys(criteriaTotals)) {
+    criteriaAverages[key] = Math.round((criteriaTotals[key] / criteriaCounts[key]) * 10) / 10;
+  }
+
   res.status(200).json({
     success: true,
     data: {
       averageRating,
       totalReviews: aggregate._count.rating,
+      hasMinimumReviews: aggregate._count.rating >= 10,
       ratingBreakdown,
+      criteriaAverages,
     }
   });
 });
@@ -735,6 +791,7 @@ const getConsultationReviews = asyncHandler(async (req, res) => {
         patientId: true,
         rating: true,
         comment: true,
+        reviewDetails: true,
         isAnonymous: true,
         reviewedAt: true,
       },
@@ -765,6 +822,7 @@ const getConsultationReviews = asyncHandler(async (req, res) => {
       patientName,
       rating: c.rating,
       comment: c.comment,
+      reviewDetails: c.reviewDetails || null,
       reviewedAt: c.reviewedAt,
     };
   });

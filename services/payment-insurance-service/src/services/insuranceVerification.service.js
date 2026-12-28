@@ -656,13 +656,15 @@ async function listForHospital(
     if (createdAtBefore) where.createdAt.lt = createdAtBefore;
   }
 
-  const skip = (Number(page) - 1) * Number(limit);
+  const safePage = Math.max(1, Number(page) || 1);
+  const safeLimit = Math.min(100, Math.max(1, Number(limit) || 20));
+  const skip = (safePage - 1) * safeLimit;
   const [items, total] = await Promise.all([
     prisma.insuranceVerification.findMany({
       where,
-      orderBy: [{ slaDueAt: 'asc' }, { createdAt: 'desc' }],
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       skip,
-      take: Number(limit),
+      take: safeLimit,
     }),
     prisma.insuranceVerification.count({ where }),
   ]);
@@ -690,7 +692,7 @@ async function listForHospital(
       ...item,
       copayPaymentStatus: txMap.get(item.appointmentId) || null,
     })),
-    pagination: { page: Number(page), limit: Number(limit), total },
+    pagination: { page: safePage, limit: safeLimit, total },
   };
 }
 
@@ -755,13 +757,15 @@ async function listForPatient(patientId, { status, page = 1, limit = 50 } = {}) 
   const where = { patientId };
   if (status) where.status = status;
 
-  const skip = (Number(page) - 1) * Number(limit);
+  const safePage = Math.max(1, Number(page) || 1);
+  const safeLimit = Math.min(100, Math.max(1, Number(limit) || 50));
+  const skip = (safePage - 1) * safeLimit;
   const [items, total] = await Promise.all([
     prisma.insuranceVerification.findMany({
       where,
       orderBy: { createdAt: 'desc' },
       skip,
-      take: Number(limit),
+      take: safeLimit,
     }),
     prisma.insuranceVerification.count({ where }),
   ]);
@@ -771,7 +775,7 @@ async function listForPatient(patientId, { status, page = 1, limit = 50 } = {}) 
       ...item,
       patientSummary: buildPatientSummary(item),
     })),
-    pagination: { page: Number(page), limit: Number(limit), total },
+    pagination: { page: safePage, limit: safeLimit, total },
   };
 }
 
@@ -780,13 +784,15 @@ async function listForAdmin({ hospitalId, status, page = 1, limit = 50 } = {}) {
   if (hospitalId) where.hospitalId = hospitalId;
   if (status) where.status = status;
 
-  const skip = (Number(page) - 1) * Number(limit);
+  const safePage = Math.max(1, Number(page) || 1);
+  const safeLimit = Math.min(100, Math.max(1, Number(limit) || 20));
+  const skip = (safePage - 1) * safeLimit;
   const [items, total] = await Promise.all([
     prisma.insuranceVerification.findMany({
       where,
-      orderBy: [{ slaDueAt: 'asc' }, { createdAt: 'desc' }],
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       skip,
-      take: Number(limit),
+      take: safeLimit,
     }),
     prisma.insuranceVerification.count({ where }),
   ]);
@@ -814,7 +820,7 @@ async function listForAdmin({ hospitalId, status, page = 1, limit = 50 } = {}) {
       ...item,
       copayPaymentStatus: txMap.get(item.appointmentId) || null,
     })),
-    pagination: { page: Number(page), limit: Number(limit), total },
+    pagination: { page: safePage, limit: safeLimit, total },
   };
 }
 

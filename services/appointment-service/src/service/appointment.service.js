@@ -1309,7 +1309,10 @@ class AppointmentService {
     }
 
     if (outcome === "PAID") {
-      if (appointment.status === "CONFIRMED" && appointment.paymentStatus === "PAID") {
+      if (
+        (appointment.status === "CONFIRMED" || appointment.status === "COMPLETED") &&
+        appointment.paymentStatus === "PAID"
+      ) {
         return appointment; // already applied — idempotent no-op
       }
       if (appointment.status === "CANCELLED") {
@@ -1319,10 +1322,11 @@ class AppointmentService {
         throw err;
       }
 
+      const nextStatus = appointment.status === "COMPLETED" ? "COMPLETED" : "CONFIRMED";
       const updated = await prisma.$transaction(async (tx) => {
         const appt = await tx.appointment.update({
           where: { id },
-          data: { status: "CONFIRMED", paymentStatus: "PAID" },
+          data: { status: nextStatus, paymentStatus: "PAID" },
           include: { slot: true },
         });
         await tx.slot.update({
