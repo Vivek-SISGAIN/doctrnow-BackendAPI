@@ -130,6 +130,7 @@ app.use('/api/family-members', familyMemberRoutes);
 app.use('/api/doctors', doctorRoutes);
 app.use('/api/specialties', specialtyRoutes);
 app.use('/internal/search', internalSearchRoute);
+app.use('/internal/doctor-reports', require('./routes/doctorReport.routes'));
 app.use('/api/hospital-admins', hospitalAdminRoutes);
 app.use('/api/super-admins', superAdminRoutes);
 app.use('/api/insurance-providers', insuranceProviderRoutes);

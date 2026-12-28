@@ -2,6 +2,9 @@ import { Router, Request, Response } from 'express';
 import healthServiceRoutes from './healthService.routes';
 import healthPackageRoutes from './healthPackage.routes';
 import doctorRoutes from './doctor.routes';
+import patientReportRoutes from './patientReport.routes';
+import doctorReportRoutes from './doctorReport.routes';
+import financialReportRoutes from './financialReport.routes';
 import hospitalAdminRoutes from './hospitalAdmin.routes';
 import stripeStatusRoutes from './stripeStatus.routes';
 
@@ -87,6 +90,9 @@ router.get('/', (_req: Request, res: Response) => {
 // Register route modules
 router.use('/health-services', healthServiceRoutes);
 router.use('/doctors', doctorRoutes);
+router.use('/reports/patients', patientReportRoutes);
+router.use('/reports/doctors', doctorReportRoutes);
+router.use('/reports/financial', financialReportRoutes);
 router.use('/health-packages', healthPackageRoutes);
 router.use('/hospital-admins', hospitalAdminRoutes);
 router.use('/stripe-status', stripeStatusRoutes);

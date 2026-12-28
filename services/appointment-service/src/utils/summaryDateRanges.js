@@ -45,4 +45,4 @@ function getRecentMonthRanges(now = new Date(), count = 6) {
   });
 }
 
-module.exports = { getSummaryDateRanges, getRecentMonthRanges };
+module.exports = { getSummaryDateRanges, getRecentMonthRanges, DUBAI_OFFSET_MS };

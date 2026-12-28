@@ -124,6 +124,8 @@ const slotRoutes = require("./routes/slot.routes");
 
 app.use("/api/appointments", appointmentRoutes);
 app.use("/api/slots", slotRoutes);
+app.use("/internal/patient-reports", require("./routes/patientReport.routes"));
+app.use("/internal/doctor-reports", require("./routes/doctorReport.routes"));
 
 if (process.env.NODE_ENV !== "test") {
   require("./cron/slot-maintenance.cron");
