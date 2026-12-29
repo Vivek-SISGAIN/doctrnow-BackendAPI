@@ -6,7 +6,7 @@ const axios = require("axios");
 const dayjs = require("dayjs");
 const schedulerService = require("./scheduler.service");
 const { RESCHEDULED_NOTE } = require("./hospitalSummary.service");
-const { scheduleAppointmentReminders, cancelAppointmentReminders } = require("../queue/notification.queue");
+const { scheduleAppointmentReminders, schedulePayLaterReminders, cancelAppointmentReminders } = require("../queue/notification.queue");
 
 class AppointmentService {
   /**
@@ -349,6 +349,10 @@ class AppointmentService {
 
     if (!isUnpaidCardCheckout) {
       this.dispatchBookingConfirmedNotifications(appointment).catch(() => {});
+    } else if (paymentMode === "PAY_LATER") {
+      schedulePayLaterReminders(appointment).catch((err) => {
+        console.error("[AppointmentService] Failed to schedule Pay Later reminders:", err.message);
+      });
     }
 
     return appointment;
@@ -366,12 +370,7 @@ class AppointmentService {
       console.error("[AppointmentService] Failed to schedule BullMQ reminders:", err.message);
     });
 
-    // 2. Schedule Redis consultation events
-    schedulerService.scheduleAppointmentEvents(appointment).catch((err) => {
-      console.error("[AppointmentService] Failed to schedule events:", err.message);
-    });
-
-    // 3. Fetch context and dispatch in-app notifications
+    // 2. Fetch context and dispatch in-app notifications
     schedulerService.fetchAppointmentContext(appointment).then((context) => {
       // Patient: Appointment Booked
       schedulerService.notifyAppointmentParty(
@@ -403,7 +402,22 @@ class AppointmentService {
         }
       );
 
-      // If already paid, also send Payment Received
+      // Hospital Admin: New Appointment Booked
+      schedulerService.notifyHospitalAdmins(
+        appointment.hospitalId,
+        "New Appointment Booked",
+        `${context.patientName} booked an appointment with Dr. ${context.doctorName} for ${context.appointmentTime}.`,
+        {
+          appointmentId: appointment.id,
+          type: "APPOINTMENT_BOOKED",
+          status: appointment.status,
+          paymentStatus: appointment.paymentStatus,
+          doctorName: context.doctorName,
+          patientName: context.patientName,
+        }
+      );
+
+      // If already paid, also send Payment Received to Patient and Hospital Admin
       if (appointment.paymentStatus === "PAID") {
         schedulerService.notifyAppointmentParty(
           appointment,
@@ -411,6 +425,18 @@ class AppointmentService {
           "Payment Received",
           `Payment is complete for your appointment with Dr. ${context.doctorName} at ${context.appointmentTime}.`,
           {
+            type: "PAYMENT_DONE",
+            status: appointment.status,
+            doctorName: context.doctorName,
+            patientName: context.patientName,
+          }
+        );
+        schedulerService.notifyHospitalAdmins(
+          appointment.hospitalId,
+          "Payment Received",
+          `Payment received for ${context.patientName}'s appointment with Dr. ${context.doctorName} (${context.appointmentTime}).`,
+          {
+            appointmentId: appointment.id,
             type: "PAYMENT_DONE",
             status: appointment.status,
             doctorName: context.doctorName,
@@ -646,6 +672,37 @@ class AppointmentService {
         doctorName: context.doctorName,
         patientName: context.patientName,
       });
+
+      if (normalizedActorRole === "PATIENT") {
+        const patientConfirmBody =
+          refundedAmount > 0
+            ? `Your appointment with Dr. ${context.doctorName} (${context.appointmentTime}) has been cancelled. A refund of AED ${Number(refundedAmount).toFixed(2)} has been initiated.`
+            : `Your appointment with Dr. ${context.doctorName} (${context.appointmentTime}) has been cancelled.`;
+        schedulerService.notifyAppointmentParty(result, "PATIENT", "Appointment Cancelled", patientConfirmBody, {
+          status: "CANCELLED",
+          type: "APPOINTMENT_CANCELLED",
+          cancelledBy: normalizedActorRole,
+          refundedAmount,
+          deductionAmount: cancellationDeduction,
+          doctorName: context.doctorName,
+          patientName: context.patientName,
+        });
+      }
+
+      schedulerService.notifyHospitalAdmins(
+        result.hospitalId,
+        "Appointment Cancelled",
+        `Appointment for ${context.patientName} with Dr. ${context.doctorName} (${context.appointmentTime}) was cancelled by ${normalizedActorRole}.`,
+        {
+          appointmentId: result.id,
+          status: "CANCELLED",
+          type: "APPOINTMENT_CANCELLED",
+          cancelledBy: normalizedActorRole,
+          refundedAmount,
+          doctorName: context.doctorName,
+          patientName: context.patientName,
+        }
+      );
     }).catch((err) => {
       console.error("[AppointmentService] Failed to send cancellation notification:", err.message);
     });
@@ -673,11 +730,14 @@ class AppointmentService {
       throw new Error("Cannot reschedule a cancelled appointment");
     }
 
-    // 5-minute rule: Cannot reschedule within 5 minutes of start time
+    // FOS 20 Sep 2026 policy rule: Enforce freeCancellationHours (default 4h) cutoff for patient reschedules
+    const normalizedActorRole = String(actorRole || "PATIENT").toUpperCase();
+    const freeRescheduleHours = Number(appointment.policySnapshot?.freeCancellationHours ?? 4);
+    const cutoffMinutes = Math.max(5, freeRescheduleHours * 60);
     const startTime = dayjs(appointment.slot.startTime);
-    if (startTime.diff(dayjs(), "minute") < 5) {
+    if (normalizedActorRole === "PATIENT" && startTime.diff(dayjs(), "minute") < cutoffMinutes) {
       throw ApiError.badRequest(
-        "Cannot reschedule within 5 minutes of the appointment start time."
+        `Cannot reschedule within ${freeRescheduleHours} hours of the appointment start time.`
       );
     }
 
@@ -707,6 +767,14 @@ class AppointmentService {
         data: { status: "AVAILABLE" },
       });
 
+      const previousRescheduleCount = Number(appointment.policySnapshot?.rescheduleCount ?? 0);
+      const nextPolicySnapshot = {
+        ...(appointment.policySnapshot && typeof appointment.policySnapshot === "object"
+          ? appointment.policySnapshot
+          : {}),
+        rescheduleCount: previousRescheduleCount + 1,
+      };
+
       // Create new appointment
       const newAppointment = await tx.appointment.create({
         data: {
@@ -714,7 +782,7 @@ class AppointmentService {
           doctorId: appointment.doctorId,
           hospitalId: appointment.hospitalId,
           slotId: newSlotId,
-          ...(appointment.policySnapshot?.paymentMode === "INSURANCE" ? { policySnapshot: appointment.policySnapshot } : {}),
+          policySnapshot: nextPolicySnapshot,
           status:
             appointment.paymentStatus === "PAID" ? "CONFIRMED" : "PENDING",
           paymentStatus: appointment.paymentStatus,
@@ -889,36 +957,41 @@ class AppointmentService {
   }
 
   /**
-   * Mark missed appointments as no-show (slot end time passed, status still CONFIRMED/PENDING, no action taken).
-   * Call when loading appointments to auto-update missed slots.
+   * Mark missed appointments as no-show (grace window passed, status still CONFIRMED/PENDING, no action taken).
+   * Delegates to schedulerService.triggerNoShowCheck so consultation attendance and provider no-shows are respected.
    * @param {string} [doctorId] - Optional: only mark appointments for this doctor
-   * @returns {Object} { count: number of appointments marked }
+   * @returns {Promise<Object>} { count: number of appointments transitioned }
    */
   async markMissedAsNoShow(doctorId) {
-    const now = new Date();
+    const graceCutoff = new Date(Date.now() - 10 * 60 * 1000);
     const where = {
       status: { in: ["CONFIRMED", "PENDING"] },
       slot: {
-        endTime: { lt: now },
+        startTime: { lte: graceCutoff },
       },
     };
     if (doctorId) where.doctorId = doctorId;
 
     const missed = await prisma.appointment.findMany({
       where,
-      select: { id: true },
+      include: { slot: true },
+      orderBy: { slot: { startTime: "asc" } },
+      take: 200,
     });
 
+    let count = 0;
     for (const apt of missed) {
-      const updated = await prisma.appointment.update({
-        where: { id: apt.id },
-        data: { status: "NO_SHOW" },
-        include: { slot: true },
-      });
-      this._notifyNoShow(updated);
+      try {
+        const result = await schedulerService.triggerNoShowCheck(apt);
+        if (result?.outcome === "NO_SHOW" || result?.outcome === "PROVIDER_NO_SHOW") {
+          count += 1;
+        }
+      } catch (err) {
+        console.error(`[AppointmentService] Failed no-show check for ${apt.id}:`, err.message);
+      }
     }
 
-    return { count: missed.length };
+    return { count };
   }
 
   /**
@@ -933,17 +1006,27 @@ class AppointmentService {
     if (appointment.status === "COMPLETED") {
       throw new Error("Cannot mark a completed appointment as no-show");
     }
+    if (appointment.status === "CANCELLED") {
+      throw new Error("Cannot mark a cancelled appointment as no-show");
+    }
+    if (appointment.status === "NO_SHOW") {
+      return appointment;
+    }
 
-    const updated = await prisma.appointment.update({
-      where: { id },
+    const claim = await prisma.appointment.updateMany({
+      where: {
+        id,
+        status: { in: ["CONFIRMED", "PENDING"] },
+      },
       data: {
         status: "NO_SHOW",
       },
-      include: {
-        slot: true,
-      },
     });
-    this._notifyNoShow(updated);
+
+    const updated = await this.findById(id);
+    if (claim.count > 0 && updated) {
+      this._notifyNoShow(updated);
+    }
     return updated;
   }
 
@@ -969,6 +1052,14 @@ class AppointmentService {
         `Your appointment with Dr. ${context.doctorName} was marked as no-show.`,
         payload
       );
+      if (appointment.hospitalId) {
+        schedulerService.notifyHospitalAdmins(
+          appointment.hospitalId,
+          "Appointment No-Show",
+          `${context.patientName} did not attend their appointment with Dr. ${context.doctorName} (${context.appointmentTime}).`,
+          { ...payload, appointmentId: appointment.id }
+        );
+      }
     }).catch((err) => {
       console.error("[AppointmentService] Failed to send no-show notifications:", err.message);
     });
@@ -1310,7 +1401,9 @@ class AppointmentService {
 
     if (outcome === "PAID") {
       if (
-        (appointment.status === "CONFIRMED" || appointment.status === "COMPLETED") &&
+        (appointment.status === "CONFIRMED" ||
+          appointment.status === "COMPLETED" ||
+          appointment.status === "NO_SHOW") &&
         appointment.paymentStatus === "PAID"
       ) {
         return appointment; // already applied — idempotent no-op
@@ -1322,7 +1415,10 @@ class AppointmentService {
         throw err;
       }
 
-      const nextStatus = appointment.status === "COMPLETED" ? "COMPLETED" : "CONFIRMED";
+      const nextStatus =
+        appointment.status === "COMPLETED" || appointment.status === "NO_SHOW"
+          ? appointment.status
+          : "CONFIRMED";
       const updated = await prisma.$transaction(async (tx) => {
         const appt = await tx.appointment.update({
           where: { id },
@@ -1336,7 +1432,9 @@ class AppointmentService {
         return appt;
       });
 
-      this.dispatchBookingConfirmedNotifications(updated).catch(() => {});
+      this.dispatchBookingConfirmedNotifications(updated).catch((err) => {
+        console.error("[AppointmentService] dispatchBookingConfirmedNotifications failed:", err.message);
+      });
 
       return updated;
     }

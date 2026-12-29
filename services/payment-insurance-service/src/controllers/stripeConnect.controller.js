@@ -7,6 +7,7 @@ const { rejectIfNotSuperAdmin } = require('../utils/roleGuards');
 const { processRefund } = require('./refund.controller');
 const { recoverFromHospital } = require('./settlement.controller');
 const { reconcileCheckoutSession } = require('../services/reconciliation.service');
+const { notifyRefundCompleted } = require('../utils/notificationClient');
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -683,6 +684,14 @@ async function handleChargeRefunded(charge) {
       status: fullyRefunded ? 'REFUNDED' : 'PARTIALLY_REFUNDED',
       hospitalNetAmount: newHospitalNetAmountMinor / 100,
     },
+  });
+
+  // Notify Patient, Hospital Admin, and Super Admin of completed refund
+  notifyRefundCompleted({
+    transaction,
+    refundAmount: pendingRefund?.amount ?? reductionMinor / 100,
+  }).catch((err) => {
+    console.warn('[webhook] charge.refunded notification dispatch failed:', err.message);
   });
 
   // If this transaction's money already left the platform balance, recover

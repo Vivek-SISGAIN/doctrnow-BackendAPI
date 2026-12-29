@@ -130,6 +130,7 @@ app.use("/internal/doctor-reports", require("./routes/doctorReport.routes"));
 if (process.env.NODE_ENV !== "test") {
   require("./cron/slot-maintenance.cron");
   require("./cron/payLaterExpiry.cron");
+  require("./cron/noShowSweep.cron");
 }
 
 // Error handling middleware

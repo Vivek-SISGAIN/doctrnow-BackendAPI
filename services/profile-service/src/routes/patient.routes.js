@@ -7,6 +7,8 @@ const {
   createCurrentPatient,
   updatePatient,
   deletePatient,
+  exportCurrentPatientData,
+  anonymizeCurrentPatient,
   getPatientsByBulkIds,
   updatePatientStatus,
   getAvatarUploadUrl
@@ -135,6 +137,8 @@ router.get('/me', getCurrentPatient);
  *       200:
  *         description: Presigned URL generated
  */
+router.get('/me/export', exportCurrentPatientData);
+router.post('/me/anonymize', anonymizeCurrentPatient);
 router.get('/me/avatar-upload-url', getAvatarUploadUrl);
 
 /**

@@ -358,6 +358,39 @@ class PatientService {
     });
   }
 
+  /**
+   * GDPR Art. 17 + UAE Healthcare Retention:
+   * Scrubs all PII from Patient and FamilyMember records while preserving
+   * referential integrity for clinical, prescription, billing, and audit records.
+   */
+  async anonymize(id) {
+    const shortId = String(id).replace(/[^a-zA-Z0-9]/g, "").slice(0, 12);
+    return prisma.$transaction(async (tx) => {
+      await tx.familyMember.updateMany({
+        where: { patientId: id },
+        data: {
+          firstName: "Anonymized",
+          lastName: "Member",
+          emiratesId: null,
+        },
+      });
+
+      return tx.patient.update({
+        where: { id },
+        data: {
+          firstName: "Anonymized",
+          lastName: "Patient",
+          email: `anonymized_${id}@deleted.doctrnow.local`,
+          mobileNumber: `ANON_${shortId}`,
+          emiratesId: `ANON-${shortId}`,
+          profileImage: "",
+          insuranceId: null,
+          status: "ANONYMIZED",
+        },
+      });
+    });
+  }
+
   findByIds(ids) {
     return prisma.patient.findMany({
       where: {

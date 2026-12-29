@@ -58,6 +58,21 @@ export class ProfileController {
         hospitalId: user?.hospitalId || user?.tenantId,
       });
 
+      const contentType = response.headers['content-type'];
+      const disposition = response.headers['content-disposition'];
+      if (
+        response.status === 200 &&
+        typeof disposition === 'string' &&
+        disposition.startsWith('attachment')
+      ) {
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition');
+        if (typeof contentType === 'string') res.setHeader('Content-Type', contentType);
+        res.setHeader('Content-Disposition', disposition);
+        res.status(response.status).send(response.data);
+        return;
+      }
+
       res.status(response.status).json(response.data);
     } catch (error: any) {
       const status = error.status || HttpStatus.INTERNAL_SERVER_ERROR;

@@ -4,6 +4,7 @@ const familyMemberService = require('../service/familyMember.service');
 const ApiError = require('../utils/ApiError');
 const asyncHandler = require('../utils/asyncHandler');
 const { publishAuditEvent, extractActor } = require('../utils/auditPublisher');
+const { collectPatientExportBundle, buildExportCsv } = require('../utils/gdprExport');
 const axios = require('axios');
 
 const getAllPatients = asyncHandler(async (req, res) => {
@@ -332,34 +333,181 @@ const deletePatient = asyncHandler(async (req, res) => {
     }
   }
 
-  await patientService.delete(patient.id);
+  await patientService.anonymize(patient.id);
   const actor = extractActor(req);
   const hospitalId = actor.hospitalId || req.headers['x-hospital-id'] || null;
 
   publishAuditEvent({
     hospitalId,
     entityType: 'PATIENT',
-    actionPerformed: 'Patient Deleted',
+    actionPerformed: 'Patient Anonymized (GDPR)',
     actionType: 'WORKFLOW',
     performedByUserId: actor.userId,
     performedByRole: actor.userRole,
     userId: actor.userId,
     userRole: actor.userRole,
-    previousValue: patient,
-    newValue: null,
-    statusChange: patient.status ? { from: patient.status, to: 'DELETED' } : null,
-    remarks: req.body?.remarks || `Patient ${patient.firstName || ''} ${patient.lastName || ''}`.trim() + ' deleted',
+    previousValue: { id: patient.id, status: patient.status },
+    newValue: { id: patient.id, status: 'ANONYMIZED' },
+    statusChange: patient.status ? { from: patient.status, to: 'ANONYMIZED' } : null,
+    remarks: req.body?.remarks || 'Patient PII anonymized',
     path: `/profiles/patients/${id}`,
     method: 'DELETE',
     metadata: {
       patientId: id,
-      patientName: `${patient.firstName || ''} ${patient.lastName || ''}`.trim(),
     },
   });
 
   res.status(200).json({
     success: true,
-    message: 'Patient deleted successfully'
+    message: 'Patient PII anonymized and auth sessions revoked'
+  });
+});
+
+/**
+ * GET /api/patients/me/export?format=json|csv
+ * GDPR Art. 20 Data Portability export for the authenticated patient.
+ */
+const exportCurrentPatientData = asyncHandler(async (req, res) => {
+  const userId = req.headers['x-user-id'];
+  if (!userId) {
+    throw ApiError.unauthorized('User ID is required');
+  }
+
+  const patient = await patientService.findByUserId(userId);
+  if (!patient) {
+    throw ApiError.notFound('Patient profile not found');
+  }
+
+  const format = String(req.query.format || 'json').toLowerCase() === 'csv' ? 'csv' : 'json';
+  const gatewayUrl = (process.env.API_BASE_URL || 'http://localhost:8080/api/v1').replace(/\/$/, '');
+  const authHeader = req.headers.authorization;
+  const internalKey = process.env.INTERNAL_SERVICE_SECRET || 'super_secret_internal_key_123';
+
+  const bundle = await collectPatientExportBundle(patient, {
+    gatewayUrl,
+    authHeader,
+    internalKey,
+  });
+
+  const actor = extractActor(req);
+  publishAuditEvent({
+    hospitalId: actor.hospitalId || null,
+    entityType: 'PATIENT',
+    actionPerformed: `GDPR Data Export (${format.toUpperCase()})`,
+    actionType: 'ACCESS',
+    performedByUserId: actor.userId,
+    performedByRole: actor.userRole,
+    userId: actor.userId,
+    userRole: actor.userRole,
+    path: '/profiles/patients/me/export',
+    method: 'GET',
+    metadata: { patientId: patient.id, format },
+  });
+
+  const dateTag = new Date().toISOString().slice(0, 10);
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition');
+
+  if (format === 'csv') {
+    const csv = buildExportCsv(bundle);
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="doctornow-my-data-${dateTag}.csv"`);
+    return res.status(200).send(csv);
+  }
+
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="doctornow-my-data-${dateTag}.json"`);
+  return res.status(200).send(JSON.stringify(bundle, null, 2));
+});
+
+/**
+ * POST /api/patients/me/anonymize
+ * GDPR Art. 17 self-service account deletion via PII anonymization & session revocation.
+ */
+const anonymizeCurrentPatient = asyncHandler(async (req, res) => {
+  const userId = req.headers['x-user-id'];
+  if (!userId) {
+    throw ApiError.unauthorized('User ID is required');
+  }
+
+  const confirmation = String(req.body?.confirmation || '').trim().toUpperCase();
+  if (confirmation !== 'DELETE') {
+    throw ApiError.badRequest('Please type DELETE to confirm account deletion.');
+  }
+
+  const patient = await patientService.findByUserId(userId);
+  if (!patient) {
+    throw ApiError.notFound('Patient profile not found');
+  }
+
+  const gatewayUrl = (process.env.API_BASE_URL || 'http://localhost:8080/api/v1').replace(/\/$/, '');
+  const authHeader = req.headers.authorization;
+  const internalKey = process.env.INTERNAL_SERVICE_SECRET || 'super_secret_internal_key_123';
+  const serviceHeaders = {
+    ...(authHeader ? { Authorization: authHeader } : {}),
+    'x-internal-service-key': internalKey,
+  };
+
+  // Pre-flight check: prevent orphaned upcoming active appointments
+  try {
+    const apptRes = await axios.get(
+      `${gatewayUrl}/appointments?patientId=${patient.id}&status=CONFIRMED,PENDING&limit=10`,
+      { headers: serviceHeaders, timeout: 5000 }
+    );
+    const activeAppts = apptRes.data?.data ?? [];
+    const nowMs = Date.now();
+    const upcomingActive = Array.isArray(activeAppts)
+      ? activeAppts.filter((a) => !a?.slot?.startTime || new Date(a.slot.startTime).getTime() > nowMs)
+      : [];
+    if (upcomingActive.length > 0) {
+      throw ApiError.conflict(
+        'You have upcoming active appointments. Please cancel or complete them before deleting your account.'
+      );
+    }
+  } catch (err) {
+    if (err instanceof ApiError) throw err;
+    console.warn('[anonymizeCurrentPatient] Appointment pre-flight check skipped:', err.message);
+  }
+
+  // Revoke active sessions and remove auth credentials
+  if (patient.userId) {
+    try {
+      await axios.delete(`${gatewayUrl}/auth/users/${patient.userId}`, {
+        headers: serviceHeaders,
+        timeout: 5000,
+      });
+    } catch (authError) {
+      console.error(
+        `[anonymizeCurrentPatient] Failed to revoke auth user ${patient.userId}:`,
+        authError?.response?.data || authError.message
+      );
+    }
+  }
+
+  await patientService.anonymize(patient.id);
+
+  const actor = extractActor(req);
+  publishAuditEvent({
+    hospitalId: actor.hospitalId || null,
+    entityType: 'PATIENT',
+    actionPerformed: 'GDPR Self-Service Account Anonymized',
+    actionType: 'WORKFLOW',
+    performedByUserId: actor.userId,
+    performedByRole: actor.userRole,
+    userId: actor.userId,
+    userRole: actor.userRole,
+    previousValue: { id: patient.id, status: patient.status },
+    newValue: { id: patient.id, status: 'ANONYMIZED' },
+    statusChange: { from: patient.status || 'ACTIVE', to: 'ANONYMIZED' },
+    remarks: 'Patient requested GDPR erasure (PII anonymized; clinical/billing records retained per law)',
+    path: '/profiles/patients/me/anonymize',
+    method: 'POST',
+    metadata: { patientId: patient.id },
+  });
+
+  res.status(200).json({
+    success: true,
+    message: 'Your personal data has been anonymized and all active sessions have been revoked.',
   });
 });
 
@@ -483,6 +631,8 @@ module.exports = {
   createCurrentPatient,
   updatePatient,
   deletePatient,
+  exportCurrentPatientData,
+  anonymizeCurrentPatient,
   updatePatientStatus,
   getPatientsByBulkIds,
   getAvatarUploadUrl

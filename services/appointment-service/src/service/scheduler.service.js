@@ -142,8 +142,8 @@ class SchedulerService {
 
     switch (reminderType) {
       case "PAYMENT_REMINDER":
-        title = "Payment Due";
-        body = `Payment is due for your appointment with Dr. ${context.doctorName} at ${context.appointmentTime}.`;
+        title = "Payment Due — Pay Later";
+        body = `Payment is due for your Pay Later appointment with Dr. ${context.doctorName} at ${context.appointmentTime}. Unpaid bookings are automatically cancelled 4 hours before the consultation.`;
         break;
       case "APPOINTMENT_REMINDER_15":
         title = "Appointment Reminder";
@@ -212,13 +212,19 @@ class SchedulerService {
   }
 
   /**
-   * Called by the notification cron job to perform the 10-minute auto no-show check
+   * Called by the notification queue or fallback sweep cron to perform the 10-minute auto no-show check.
+   * Idempotent and concurrency-safe via conditional updateMany on CONFIRMED/PENDING status.
    */
   async triggerNoShowCheck(appointment) {
+    if (!appointment?.id) return { outcome: "INVALID" };
+    if (!["CONFIRMED", "PENDING"].includes(appointment.status)) {
+      return { outcome: "ALREADY_HANDLED" };
+    }
+
     console.log(`[SchedulerService] Executing No-Show check for appointment ${appointment.id}`);
 
     // Check consultation attendance from consultation-service
-    let isProviderNoShow = false;
+    let consultData = null;
     const baseUrl = process.env.BASE_URL || "http://localhost:8080/api/v1/";
     const consultUrl = `${baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`}consultations/appointment/${appointment.id}`;
 
@@ -230,20 +236,48 @@ class SchedulerService {
         },
         timeout: 3000,
       });
-      const consultData = consultRes.data?.data;
-      // If patient was waiting in the virtual lobby, but doctor never started call or connected:
-      if (consultData?.patientJoinedAt && !consultData?.startedAt && !consultData?.doctorAuthId) {
-        isProviderNoShow = true;
-      }
+      consultData = consultRes.data?.data ?? null;
     } catch (e) {
-      console.warn(`[SchedulerService] Could not check consultation attendance for ${appointment.id}:`, e.message);
+      if (e.response?.status !== 404) {
+        console.warn(
+          `[SchedulerService] Consultation lookup failed for ${appointment.id}; deferring no-show check:`,
+          e.message
+        );
+        throw e;
+      }
     }
+
+    // If the consultation already completed, sync appointment to COMPLETED instead of NO_SHOW
+    if (consultData?.status === "COMPLETED" || consultData?.endedAt) {
+      const syncResult = await prisma.appointment.updateMany({
+        where: { id: appointment.id, status: { in: ["CONFIRMED", "PENDING"] } },
+        data: { status: "COMPLETED" },
+      });
+      if (syncResult.count > 0) {
+        console.log(`[SchedulerService] Synced appointment ${appointment.id} to COMPLETED from consultation state.`);
+      }
+      return { outcome: "COMPLETED" };
+    }
+
+    // If the consultation has started / is in progress, never mark it as NO_SHOW
+    if (consultData?.status === "IN_PROGRESS" || consultData?.startedAt) {
+      console.log(`[SchedulerService] Consultation ${appointment.id} is in progress; skipping no-show.`);
+      return { outcome: "IN_PROGRESS" };
+    }
+
+    // If patient was waiting in the virtual lobby, but doctor never started call or connected:
+    const isProviderNoShow = Boolean(
+      consultData?.patientJoinedAt && !consultData?.startedAt && !consultData?.doctorAuthId
+    );
 
     if (isProviderNoShow) {
       console.log(`[SchedulerService] Provider No-Show detected for appointment ${appointment.id}. Triggering 100% full refund.`);
 
-      const updated = await prisma.appointment.update({
-        where: { id: appointment.id },
+      const claim = await prisma.appointment.updateMany({
+        where: {
+          id: appointment.id,
+          status: { in: ["CONFIRMED", "PENDING"] },
+        },
         data: {
           status: "CANCELLED",
           cancellationReason: "Provider No-Show (Doctor did not attend within 10-minute grace window)",
@@ -251,6 +285,14 @@ class SchedulerService {
           cancelledBy: "DOCTOR",
           cancelledAt: new Date(),
         },
+      });
+
+      if (claim.count === 0) {
+        return { outcome: "ALREADY_HANDLED" };
+      }
+
+      const updated = await prisma.appointment.findUnique({
+        where: { id: appointment.id },
         include: { slot: true },
       });
 
@@ -303,16 +345,27 @@ class SchedulerService {
         `You did not attend the scheduled appointment for ${context.patientName} within the 10-minute grace period. A full refund was issued to the patient.`,
         notifyPayload
       );
-      return;
+      return { outcome: "PROVIDER_NO_SHOW" };
     }
 
     // Default: Patient No-Show or Mutual Absence (neither attended) -> 0% refund
-    const updated = await prisma.appointment.update({
-      where: { id: appointment.id },
+    const claim = await prisma.appointment.updateMany({
+      where: {
+        id: appointment.id,
+        status: { in: ["CONFIRMED", "PENDING"] },
+      },
       data: {
         status: "NO_SHOW",
         cancellationReasonCode: "PATIENT_NO_SHOW",
       },
+    });
+
+    if (claim.count === 0) {
+      return { outcome: "ALREADY_HANDLED" };
+    }
+
+    const updated = await prisma.appointment.findUnique({
+      where: { id: appointment.id },
       include: { slot: true },
     });
 
@@ -340,6 +393,15 @@ class SchedulerService {
       `Your appointment with Dr. ${context.doctorName} was marked as no-show.`,
       notifyPayload
     );
+    if (updated.hospitalId) {
+      await this.notifyHospitalAdmins(
+        updated.hospitalId,
+        "Appointment No-Show",
+        `${context.patientName} did not attend their appointment with Dr. ${context.doctorName} (${context.appointmentTime}).`,
+        { ...notifyPayload, appointmentId: updated.id }
+      );
+    }
+    return { outcome: "NO_SHOW" };
   }
 
   async resolveAuthUserId(profileId, role) {
@@ -392,10 +454,11 @@ class SchedulerService {
    * notification-service port (3008) and API gateway port (8080) seamlessly.
    */
   async sendImmediateNotification(userId, title, body, payload = {}) {
-    const targetRole = payload.targetRole || payload.role;
-    const resolvedUserId = targetRole
-      ? await this.resolveAuthUserId(userId, targetRole)
-      : userId;
+    const targetRole = String(payload.targetRole || payload.role || "").toUpperCase();
+    const resolvedUserId =
+      targetRole === "PATIENT" || targetRole === "DOCTOR"
+        ? await this.resolveAuthUserId(userId, targetRole)
+        : userId;
 
     const notifServiceUrl = (process.env.NOTIFICATION_SERVICE_URL || "http://localhost:3008").replace(/\/+$/, "");
     const gatewayBaseUrl = (process.env.BASE_URL || "http://localhost:8080/api/v1").replace(/\/+$/, "");
@@ -439,16 +502,6 @@ class SchedulerService {
     if (!sent) {
       console.warn(`[SchedulerService] Could not deliver notification to ${resolvedUserId} (${title}) via any endpoint.`);
     }
-
-    // Also send to profileId if resolvedUserId is different from original userId to guarantee delivery
-    if (sent && resolvedUserId !== userId) {
-      for (const url of candidateUrls) {
-        try {
-          await axios.post(url, { ...data, userId }, { headers, timeout: 2000 });
-          break;
-        } catch (_) {}
-      }
-    }
   }
 
   async notifyAppointmentParty(appointment, targetRole, title, body, payload = {}) {
@@ -458,6 +511,49 @@ class SchedulerService {
       title,
       body,
       this.buildNotificationPayload(appointment, { ...payload, targetRole })
+    );
+  }
+
+  async fetchAdminUserIds(path) {
+    const profileUrl = (process.env.PROFILE_SERVICE_URL || "http://localhost:5000").replace(/\/+$/, "");
+    const baseUrl = (process.env.BASE_URL || "http://localhost:8080/api/v1").replace(/\/+$/, "");
+    const headers = {
+      ...(process.env.INTERNAL_SERVICE_SECRET
+        ? {
+            "x-internal-service-key": process.env.INTERNAL_SERVICE_SECRET,
+            "x-internal-secret": process.env.INTERNAL_SERVICE_SECRET,
+          }
+        : {}),
+    };
+    const urls = [`${profileUrl}/api/${path}`, `${baseUrl}/profiles/${path}`];
+    for (const url of urls) {
+      try {
+        const res = await axios.get(url, { headers, timeout: 3000 });
+        const list = res.data?.data?.items || res.data?.data || res.data || [];
+        if (Array.isArray(list)) {
+          return [...new Set(list.map((a) => a?.userId).filter(Boolean))];
+        }
+      } catch (_) {}
+    }
+    return [];
+  }
+
+  async notifyHospitalAdmins(hospitalId, title, body, payload = {}) {
+    if (!hospitalId) return;
+    const userIds = await this.fetchAdminUserIds(`hospital-admins/hospital/id/${encodeURIComponent(hospitalId)}`);
+    await Promise.allSettled(
+      userIds.map((uid) =>
+        this.sendImmediateNotification(uid, title, body, { ...payload, hospitalId, targetRole: "HOSPITAL_ADMIN" })
+      )
+    );
+  }
+
+  async notifySuperAdmins(title, body, payload = {}) {
+    const userIds = await this.fetchAdminUserIds("super-admins");
+    await Promise.allSettled(
+      userIds.map((uid) =>
+        this.sendImmediateNotification(uid, title, body, { ...payload, targetRole: "SUPER_ADMIN" })
+      )
     );
   }
 }

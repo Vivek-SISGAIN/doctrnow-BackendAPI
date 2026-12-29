@@ -100,6 +100,28 @@ async function scheduleAppointmentReminders(appointment) {
   }
 }
 
+async function schedulePayLaterReminders(appointment) {
+  const startTime = appointment?.slot?.startTime;
+  if (!startTime) return;
+
+  const id = appointment.id;
+  const reminders = [
+    { jobId: `pay_later_reminder_5h_${id}`, type: "PAYMENT_REMINDER", role: "PATIENT", minutesBefore: 300 },
+    { jobId: `pay_later_reminder_4h30m_${id}`, type: "PAYMENT_REMINDER", role: "PATIENT", minutesBefore: 270 },
+  ];
+
+  for (const r of reminders) {
+    const delay = calcDelay(startTime, r.minutesBefore);
+    if (delay === null) continue;
+    await notificationQueue.add(
+      "send-reminder",
+      { appointmentId: id, reminderType: r.type, targetRole: r.role },
+      { jobId: r.jobId, delay }
+    );
+    console.log(`[NotificationQueue] Scheduled ${r.jobId} in ${Math.round(delay / 1000)}s`);
+  }
+}
+
 /**
  * Remove all scheduled reminder jobs for a cancelled / rescheduled appointment.
  * This is the key benefit over RabbitMQ — ghost notifications are instantly eliminated.
@@ -115,6 +137,8 @@ async function cancelAppointmentReminders(appointmentId) {
     `reminder_5m_doctor_${appointmentId}`,
     `reminder_1m_doctor_${appointmentId}`,
     `reminder_15s_doctor_${appointmentId}`,
+    `pay_later_reminder_5h_${appointmentId}`,
+    `pay_later_reminder_4h30m_${appointmentId}`,
     `no_show_${appointmentId}`,
   ];
 
@@ -161,6 +185,11 @@ function startNotificationWorker() {
           return;
         }
 
+        if (reminderType === "PAYMENT_REMINDER" && appointment.paymentStatus === "PAID") {
+          console.log(`[NotificationQueue] Appointment ${appointmentId} is already PAID; skipping ${reminderType}.`);
+          return;
+        }
+
         await schedulerService.triggerReminder(appointment, targetRole, reminderType);
         console.log(`[NotificationQueue] Delivered ${reminderType} to ${targetRole} for appointment ${appointmentId}`);
 
@@ -196,6 +225,7 @@ function startNotificationWorker() {
 module.exports = {
   notificationQueue,
   scheduleAppointmentReminders,
+  schedulePayLaterReminders,
   cancelAppointmentReminders,
   startNotificationWorker,
 };
