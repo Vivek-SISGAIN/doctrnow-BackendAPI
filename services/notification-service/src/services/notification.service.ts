@@ -2,6 +2,7 @@ import axios from "axios";
 import { PrismaClient, Channel, Notification, Prisma } from "@prisma/client";
 import { QueueService } from "./queue.service";
 import { pushService } from "./push.service";
+import { emailService } from "./email.service";
 import { emitToUser } from "../sockets";
 import { randomUUID } from "crypto";
 
@@ -53,6 +54,46 @@ export class NotificationService {
       emitToUser(notification.userId, "notification", eventPayload);
       emitToUser(notification.userId, "notification:new", eventPayload);
       return notification;
+    }
+
+    // Send EMAIL directly so shared/remote RabbitMQ workers never steal local email jobs.
+    if (data.channel === "EMAIL") {
+      const toEmail =
+        notification.payload &&
+        typeof notification.payload === "object" &&
+        !Array.isArray(notification.payload)
+          ? (notification.payload as Record<string, unknown>).to
+          : undefined;
+      if (typeof toEmail !== "string" || !toEmail.includes("@")) {
+        return await prisma.notification.update({
+          where: { id: notification.id },
+          data: { status: "FAILED" },
+        });
+      }
+      try {
+        await emailService.sendEmail(
+          toEmail,
+          notification.title,
+          emailService.buildNotificationHtml(
+            notification.title,
+            notification.body,
+            notification.payload as Record<string, unknown> | null,
+          ),
+        );
+        return await prisma.notification.update({
+          where: { id: notification.id },
+          data: { status: "SENT" },
+        });
+      } catch (emailErr) {
+        console.warn(
+          "[NotificationService] Direct EMAIL send failed:",
+          emailErr instanceof Error ? emailErr.message : emailErr,
+        );
+        return await prisma.notification.update({
+          where: { id: notification.id },
+          data: { status: "FAILED" },
+        });
+      }
     }
 
     // When the user is currently online, we rely on the IN_APP channel

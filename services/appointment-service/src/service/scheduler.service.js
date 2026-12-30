@@ -38,6 +38,11 @@ const profileUserIdCache = {
   PATIENT: new Map(),
 };
 
+const profileEmailCache = {
+  DOCTOR: new Map(),
+  PATIENT: new Map(),
+};
+
 class SchedulerService {
   formatPersonName(profile, fallback) {
     if (!profile) return fallback;
@@ -127,6 +132,7 @@ class SchedulerService {
       doctorId: appointment.doctorId,
       patientId: appointment.patientId,
       hospitalId: appointment.hospitalId,
+      consultationType: appointment.consultationType,
       appointmentTime: appointment.slot?.startTime,
       ...payload,
     };
@@ -207,6 +213,7 @@ class SchedulerService {
     await this.notifyAppointmentParty(appointment, targetRole, title, body, {
       type: reminderType,
       isReminder: true,
+      ...(reminderType === "PAYMENT_REMINDER" ? { sendEmail: true } : {}),
       context,
     });
   }
@@ -326,6 +333,7 @@ class SchedulerService {
       const notifyPayload = {
         status: "CANCELLED",
         type: "PROVIDER_NO_SHOW",
+        sendEmail: true,
         doctorName: context.doctorName,
         patientName: context.patientName,
       };
@@ -391,7 +399,7 @@ class SchedulerService {
       "PATIENT",
       "Appointment No-Show",
       `Your appointment with Dr. ${context.doctorName} was marked as no-show.`,
-      notifyPayload
+      { ...notifyPayload, sendEmail: true }
     );
     if (updated.hospitalId) {
       await this.notifyHospitalAdmins(
@@ -439,6 +447,9 @@ class SchedulerService {
         const profile = response.data?.data ?? response.data;
         const userId = profile?.userId || profileId;
         cache?.set(profileId, userId);
+        if (profile?.email) {
+          profileEmailCache[normalizedRole]?.set(profileId, profile.email);
+        }
         return userId;
       } catch (error) {
         // Continue to fallback candidate
@@ -446,6 +457,15 @@ class SchedulerService {
     }
 
     return profileId;
+  }
+
+  async resolveEmail(profileId, role) {
+    if (!profileId || role === "SYSTEM") return null;
+    const normalizedRole = String(role).toUpperCase();
+    const emailCache = profileEmailCache[normalizedRole];
+    if (emailCache?.has(profileId)) return emailCache.get(profileId);
+    await this.resolveAuthUserId(profileId, normalizedRole);
+    return emailCache?.get(profileId) || null;
   }
 
   /**
@@ -460,6 +480,14 @@ class SchedulerService {
         ? await this.resolveAuthUserId(userId, targetRole)
         : userId;
 
+    let toEmail = typeof payload.to === "string" && payload.to.includes("@") ? payload.to : null;
+    if (!toEmail && payload.sendEmail && (targetRole === "PATIENT" || targetRole === "DOCTOR")) {
+      toEmail = await this.resolveEmail(userId, targetRole);
+    }
+
+    const channels = toEmail ? ["IN_APP", "PUSH", "EMAIL"] : ["IN_APP", "PUSH"];
+    const finalPayload = toEmail ? { ...payload, to: toEmail } : payload;
+
     const notifServiceUrl = (process.env.NOTIFICATION_SERVICE_URL || "http://localhost:3008").replace(/\/+$/, "");
     const gatewayBaseUrl = (process.env.BASE_URL || "http://localhost:8080/api/v1").replace(/\/+$/, "");
 
@@ -470,10 +498,10 @@ class SchedulerService {
 
     const data = {
       userId: resolvedUserId,
-      channels: ["IN_APP", "PUSH"],
+      channels,
       title,
       body,
-      payload,
+      payload: finalPayload,
     };
 
     const headers = {

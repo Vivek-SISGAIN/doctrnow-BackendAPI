@@ -64,6 +64,7 @@ async function processExpiredPayLaterBookings() {
           {
             type: 'APPOINTMENT_CANCELLED',
             reasonCode: 'PAY_LATER_CUTOFF_EXPIRED',
+            sendEmail: true,
           }
         )
         .catch(() => {});

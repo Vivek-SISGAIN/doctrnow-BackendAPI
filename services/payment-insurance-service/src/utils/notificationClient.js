@@ -21,12 +21,14 @@ async function sendToUser(userId, title, body, payload = {}) {
   const notifUrl = (process.env.NOTIFICATION_SERVICE_URL || 'http://localhost:3008').replace(/\/+$/, '');
   const baseUrl = (process.env.BASE_URL || 'http://localhost:8080/api/v1').replace(/\/+$/, '');
   const urls = [`${notifUrl}/api/notifications/single`, `${baseUrl}/notifications/single`];
+  const hasEmail = typeof payload?.to === 'string' && payload.to.includes('@');
+  const channels = hasEmail ? ['IN_APP', 'PUSH', 'EMAIL'] : ['IN_APP', 'PUSH'];
 
   for (const url of urls) {
     try {
       await axios.post(
         url,
-        { userId, channels: ['IN_APP', 'PUSH'], title, body, payload },
+        { userId, channels, title, body, payload },
         { headers: internalHeaders(), timeout: 3500 }
       );
       return;
@@ -34,21 +36,28 @@ async function sendToUser(userId, title, body, payload = {}) {
   }
 }
 
-async function resolvePatientUserId(patientId) {
-  if (!patientId) return null;
+async function resolvePatientContact(patientId) {
+  if (!patientId) return { userId: null, email: null };
   const profileUrl = (process.env.PROFILE_SERVICE_URL || 'http://localhost:5000').replace(/\/+$/, '');
   const baseUrl = (process.env.BASE_URL || 'http://localhost:8080/api/v1').replace(/\/+$/, '');
   for (const url of [`${profileUrl}/api/patients/${patientId}`, `${baseUrl}/profiles/patients/${patientId}`]) {
     try {
       const res = await axios.get(url, { headers: internalHeaders(), timeout: 2500 });
       const p = res.data?.data ?? res.data;
-      if (p?.userId) return p.userId;
+      if (p?.userId || p?.email) {
+        return { userId: p.userId || patientId, email: p.email || null };
+      }
     } catch (_) {}
   }
-  return patientId;
+  return { userId: patientId, email: null };
 }
 
-async function fetchAdminUserIds(path) {
+async function resolvePatientUserId(patientId) {
+  const contact = await resolvePatientContact(patientId);
+  return contact.userId;
+}
+
+async function fetchAdminContacts(path) {
   const profileUrl = (process.env.PROFILE_SERVICE_URL || 'http://localhost:5000').replace(/\/+$/, '');
   const baseUrl = (process.env.BASE_URL || 'http://localhost:8080/api/v1').replace(/\/+$/, '');
   for (const url of [`${profileUrl}/api/${path}`, `${baseUrl}/profiles/${path}`]) {
@@ -56,11 +65,24 @@ async function fetchAdminUserIds(path) {
       const res = await axios.get(url, { headers: internalHeaders(), timeout: 2500 });
       const list = res.data?.data?.items || res.data?.data || res.data || [];
       if (Array.isArray(list)) {
-        return [...new Set(list.map((a) => a?.userId).filter(Boolean))];
+        const seen = new Set();
+        const contacts = [];
+        for (const a of list) {
+          if (a?.userId && !seen.has(a.userId)) {
+            seen.add(a.userId);
+            contacts.push({ userId: a.userId, email: a.email || null });
+          }
+        }
+        return contacts;
       }
     } catch (_) {}
   }
   return [];
+}
+
+async function fetchAdminUserIds(path) {
+  const contacts = await fetchAdminContacts(path);
+  return contacts.map((c) => c.userId);
 }
 
 async function notifyRefundCompleted({ transaction, refundAmount }) {
@@ -71,42 +93,91 @@ async function notifyRefundCompleted({ transaction, refundAmount }) {
     appointmentId: transaction.appointmentId,
     hospitalId: transaction.hospitalId,
     amount: Number(amountFormatted),
+    currency: String(transaction.currency || 'AED').toUpperCase(),
+    doctorName: transaction.doctorName,
+    hospitalName: transaction.hospitalName,
+    patientName: transaction.patientName,
+    consultationType: transaction.consultationType,
+    paymentMethod:
+      transaction.cardBrand && transaction.cardLast4
+        ? `${String(transaction.cardBrand).toUpperCase()} •••• ${transaction.cardLast4}`
+        : transaction.paymentMethodType || 'Card',
+    receiptUrl: transaction.receiptUrl,
+    paidAt: new Date().toISOString(),
   };
 
-  const patientUserId = await resolvePatientUserId(transaction.patientId);
-  const [hospitalAdminIds, superAdminIds] = await Promise.all([
-    transaction.hospitalId ? fetchAdminUserIds(`hospital-admins/hospital/id/${encodeURIComponent(transaction.hospitalId)}`) : [],
-    fetchAdminUserIds('super-admins'),
+  const [patientContact, hospitalAdmins, superAdmins] = await Promise.all([
+    resolvePatientContact(transaction.patientId),
+    transaction.hospitalId ? fetchAdminContacts(`hospital-admins/hospital/id/${encodeURIComponent(transaction.hospitalId)}`) : [],
+    fetchAdminContacts('super-admins'),
   ]);
 
   await Promise.allSettled([
-    patientUserId
+    patientContact.userId
       ? sendToUser(
-          patientUserId,
+          patientContact.userId,
           'Refund Completed',
           `Your refund of AED ${amountFormatted} has been processed to your original payment method.`,
-          { ...payload, targetRole: 'PATIENT' }
+          { ...payload, targetRole: 'PATIENT', ...(patientContact.email ? { to: patientContact.email } : {}) }
         )
       : Promise.resolve(),
-    ...hospitalAdminIds.map((uid) =>
+    ...hospitalAdmins.map((admin) =>
       sendToUser(
-        uid,
+        admin.userId,
         'Refund Processed',
         `A refund of AED ${amountFormatted} was completed for transaction ${transaction.id}.`,
-        { ...payload, targetRole: 'HOSPITAL_ADMIN' }
+        { ...payload, targetRole: 'HOSPITAL_ADMIN', ...(admin.email ? { to: admin.email } : {}) }
       )
     ),
-    ...superAdminIds.map((uid) =>
+    ...superAdmins.map((admin) =>
       sendToUser(
-        uid,
+        admin.userId,
         'Refund Completed',
         `Refund of AED ${amountFormatted} completed for transaction ${transaction.id}.`,
-        { ...payload, targetRole: 'SUPER_ADMIN' }
+        { ...payload, targetRole: 'SUPER_ADMIN', ...(admin.email ? { to: admin.email } : {}) }
       )
     ),
   ]);
 }
 
+async function notifyHospitalInsuranceRequest({ verification, isResubmission = false }) {
+  if (!verification?.hospitalId) return;
+  const hospitalAdmins = await fetchAdminContacts(
+    `hospital-admins/hospital/id/${encodeURIComponent(verification.hospitalId)}`
+  );
+  if (hospitalAdmins.length === 0) return;
+
+  const title = isResubmission
+    ? 'Insurance Details Resubmitted'
+    : 'New Insurance Verification Request';
+  const insurer = verification.insurerName || 'Insurance';
+  const member = verification.memberCardId ? ` (Card: ${verification.memberCardId})` : '';
+  const body = isResubmission
+    ? `A patient resubmitted ${insurer}${member} details for verification.`
+    : `A patient submitted a new ${insurer}${member} verification request awaiting review.`;
+
+  const payload = {
+    type: isResubmission ? 'INSURANCE_VERIFICATION_RESUBMITTED' : 'INSURANCE_VERIFICATION_REQUEST',
+    verificationId: verification.id,
+    appointmentId: verification.appointmentId,
+    hospitalId: verification.hospitalId,
+    status: verification.status,
+    targetRole: 'HOSPITAL_ADMIN',
+  };
+
+  await Promise.allSettled(
+    hospitalAdmins.map((admin) =>
+      sendToUser(admin.userId, title, body, {
+        ...payload,
+        ...(admin.email ? { to: admin.email } : {}),
+      })
+    )
+  );
+}
+
 module.exports = {
+  sendToUser,
+  resolvePatientContact,
   notifyRefundCompleted,
+  notifyHospitalInsuranceRequest,
 };
