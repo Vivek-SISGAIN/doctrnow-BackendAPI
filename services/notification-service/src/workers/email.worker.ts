@@ -38,9 +38,26 @@ export const startEmailWorker = async () => {
       });
 
       // 3. Execute channel logic
-      // In reality, resolve email from userId. Assuming payload contains an email address or using a dummy.
-      const toEmail = (dbNotification.payload as any)?.to || `${dbNotification.userId}@example.com`;
-      await emailService.sendEmail(toEmail, dbNotification.title, dbNotification.body);
+      const toEmail = (dbNotification.payload as any)?.to;
+      if (typeof toEmail !== 'string' || !toEmail.includes('@')) {
+        console.warn(`[EmailWorker] Missing recipient email (payload.to) for notification ${dbNotification.id}; skipping.`);
+        await prisma.notification.update({
+          where: { id: dbNotification.id },
+          data: { status: 'FAILED' },
+        });
+        channel.ack(msg);
+        return;
+      }
+
+      await emailService.sendEmail(
+        toEmail,
+        dbNotification.title,
+        emailService.buildNotificationHtml(
+          dbNotification.title,
+          dbNotification.body,
+          dbNotification.payload as Record<string, unknown> | null,
+        ),
+      );
 
       // 4. Mark Sent & Ack
       await prisma.notification.update({

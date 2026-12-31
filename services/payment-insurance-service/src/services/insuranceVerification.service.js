@@ -2,6 +2,11 @@
 
 const axios = require('axios');
 const prisma = require('../config/prismaClient');
+const {
+  sendToUser,
+  resolvePatientContact,
+  notifyHospitalInsuranceRequest,
+} = require('../utils/notificationClient');
 
 const env = {
   get appointmentUrl() { return process.env.APPOINTMENT_SERVICE_URL; },
@@ -132,25 +137,24 @@ function buildPatientSummary(verification) {
  * Best-effort notification dispatch — never fails the verification state transition.
  */
 async function notifyPatientInsuranceUpdate(verification) {
-  if (!env.notificationUrl) return;
   try {
     const summary = buildPatientSummary(verification);
-    await axios.post(
-      `${env.notificationUrl}/api/notifications`,
+    const contact = await resolvePatientContact(verification.patientId);
+    if (!contact.userId) return;
+
+    await sendToUser(
+      contact.userId,
+      'Insurance Verification Update',
+      summary.message,
       {
-        userIds: [verification.patientId],
-        channels: ['IN_APP', 'PUSH'],
-        title: 'Insurance Verification Update',
-        body: summary.message,
-        payload: {
-          type: 'INSURANCE_VERIFICATION_UPDATE',
-          verificationId: verification.id,
-          appointmentId: verification.appointmentId,
-          status: verification.status,
-          patientShareAmount: summary.patientShareAmount,
-        },
-      },
-      { headers: internalHeaders(), timeout: 3000 }
+        type: 'INSURANCE_VERIFICATION_UPDATE',
+        verificationId: verification.id,
+        appointmentId: verification.appointmentId,
+        status: verification.status,
+        patientShareAmount: summary.patientShareAmount,
+        targetRole: 'PATIENT',
+        ...(contact.email ? { to: contact.email } : {}),
+      }
     );
   } catch (err) {
     console.warn('[insurance] Patient notification skipped:', err.message);
@@ -420,6 +424,10 @@ async function initiateVerification(payload, authContext = {}) {
     throw err;
   }
 
+  notifyHospitalInsuranceRequest({ verification, isResubmission: false }).catch((err) => {
+    console.warn('[insurance] Hospital notification skipped:', err.message);
+  });
+
   return {
     verification,
     patientSummary: buildPatientSummary(verification),
@@ -574,6 +582,10 @@ async function requestRecheck(verificationId, reason, actor) {
   });
 
   await notifyPatientInsuranceUpdate(updated);
+  notifyHospitalInsuranceRequest({ verification: updated, isResubmission: true }).catch((err) => {
+    console.warn('[insurance] Hospital resubmission notification skipped:', err.message);
+  });
+
   return { verification: updated, patientSummary: buildPatientSummary(updated) };
 }
 
@@ -639,6 +651,10 @@ async function resubmitDetails(verificationId, updates, patientId) {
     });
 
     return record;
+  });
+
+  notifyHospitalInsuranceRequest({ verification: updated, isResubmission: true }).catch((err) => {
+    console.warn('[insurance] Hospital resubmission notification skipped:', err.message);
   });
 
   return { verification: updated, patientSummary: buildPatientSummary(updated) };

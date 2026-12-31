@@ -380,6 +380,7 @@ class AppointmentService {
         `Your appointment with Dr. ${context.doctorName} is booked for ${context.appointmentTime}.`,
         {
           type: "APPOINTMENT_BOOKED",
+          sendEmail: true,
           status: appointment.status,
           paymentStatus: appointment.paymentStatus,
           doctorName: context.doctorName,
@@ -395,6 +396,7 @@ class AppointmentService {
         `${context.patientName} booked an appointment for ${context.appointmentTime}.`,
         {
           type: "APPOINTMENT_BOOKED",
+          sendEmail: true,
           status: appointment.status,
           paymentStatus: appointment.paymentStatus,
           doctorName: context.doctorName,
@@ -426,6 +428,7 @@ class AppointmentService {
           `Payment is complete for your appointment with Dr. ${context.doctorName} at ${context.appointmentTime}.`,
           {
             type: "PAYMENT_DONE",
+            sendEmail: true,
             status: appointment.status,
             doctorName: context.doctorName,
             patientName: context.patientName,
@@ -664,6 +667,7 @@ class AppointmentService {
       schedulerService.notifyAppointmentParty(result, targetRole, "Appointment Cancelled", body, {
         status: "CANCELLED",
         type: "APPOINTMENT_CANCELLED",
+        sendEmail: true,
         cancelledBy: normalizedActorRole,
         reason,
         reasonCategory: cancellationReasonCode,
@@ -681,6 +685,7 @@ class AppointmentService {
         schedulerService.notifyAppointmentParty(result, "PATIENT", "Appointment Cancelled", patientConfirmBody, {
           status: "CANCELLED",
           type: "APPOINTMENT_CANCELLED",
+          sendEmail: true,
           cancelledBy: normalizedActorRole,
           refundedAmount,
           deductionAmount: cancellationDeduction,
@@ -842,6 +847,7 @@ class AppointmentService {
         previousAppointmentId: appointmentId,
         status: newAppointment.status,
         type: "APPOINTMENT_RESCHEDULED",
+        sendEmail: true,
         rescheduledBy: normalizedActorRole || "PATIENT",
         doctorName: context.doctorName,
         patientName: context.patientName,
@@ -1050,7 +1056,7 @@ class AppointmentService {
         "PATIENT",
         "Appointment No-Show",
         `Your appointment with Dr. ${context.doctorName} was marked as no-show.`,
-        payload
+        { ...payload, sendEmail: true }
       );
       if (appointment.hospitalId) {
         schedulerService.notifyHospitalAdmins(
