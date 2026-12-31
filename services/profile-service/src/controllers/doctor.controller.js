@@ -6,6 +6,7 @@ const ApiError = require('../utils/ApiError');
 const asyncHandler = require('../utils/asyncHandler');
 const { uploadToS3 } = require('../utils/s3Handler');
 const { publishAuditEvent, extractActor } = require('../utils/auditPublisher');
+const { buildDoctorsCsv } = require('../utils/doctorCsv');
 
 /**
  * Doctor counts for the caller's own hospital. The hospital comes from the
@@ -761,6 +762,88 @@ const updateDoctorProfileImage = asyncHandler(async (req, res) => {
   }
 });
 
+const exportDoctors = asyncHandler(async (req, res) => {
+  const userRole = req.headers['x-user-role'];
+  if (userRole !== 'SUPER_ADMIN') {
+    throw ApiError.forbidden('Only super admins can export doctors');
+  }
+
+  const {
+    specialty,
+    specialtyId,
+    search,
+    gender,
+    facility,
+    languages,
+    distanceRange,
+    maxFee,
+    minExperience,
+    countries,
+    countryOfEducation,
+    educationCountry,
+    educationCountries,
+    emirate,
+    emirates,
+    workingDay,
+    status,
+    availabilityStatus,
+    hospitalId,
+    startDate,
+    endDate,
+    fromDate,
+    toDate,
+    dateField,
+    sortBy = 'recent',
+  } = { ...req.query, ...req.body };
+
+  const effectiveStartDate = startDate || fromDate;
+  const effectiveEndDate = endDate || toDate;
+  if (
+    effectiveStartDate &&
+    effectiveEndDate &&
+    new Date(effectiveStartDate) > new Date(effectiveEndDate)
+  ) {
+    throw ApiError.badRequest('Start date must be on or before end date.');
+  }
+
+  let specialtyName = specialty;
+  if (specialtyId && !specialtyName) {
+    const spec = await specialtyService.findById(specialtyId);
+    if (spec) specialtyName = spec.name;
+  }
+
+  const filters = {
+    specialtyName,
+    search,
+    gender,
+    facility,
+    languages,
+    distanceRange,
+    maxFee,
+    minExperience,
+    countries,
+    countryOfEducation: countryOfEducation || educationCountry || educationCountries,
+    emirate: emirate || emirates,
+    workingDay,
+    status,
+    availabilityStatus,
+    hospitalId,
+    startDate: effectiveStartDate,
+    endDate: effectiveEndDate,
+    dateField: effectiveStartDate || effectiveEndDate ? (dateField || 'createdAt') : undefined,
+  };
+
+  const doctors = await doctorService.findAllForExport(filters, sortBy);
+  const csv = buildDoctorsCsv(doctors);
+  const filename = `doctors-${new Date().toISOString().slice(0, 10)}.csv`;
+
+  res
+    .set('Cache-Control', 'no-store')
+    .attachment(filename)
+    .type('text/csv;charset=utf-8')
+    .send(`\uFEFF${csv}`);
+});
+
 module.exports = {
   getDoctorSummary,
   getDoctorById,
@@ -769,6 +852,7 @@ module.exports = {
   checkExists,
   deleteDoctor,
   getAllDoctors,
+  exportDoctors,
   searchDoctorsBySpecialization,
   getAvailability,
   setAvailability,

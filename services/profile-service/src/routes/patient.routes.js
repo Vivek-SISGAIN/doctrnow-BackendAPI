@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const {
   getAllPatients,
+  exportPatients,
   getPatientById,
   getCurrentPatient,
   createCurrentPatient,
@@ -105,6 +106,8 @@ const validate = require('../middleware/validation');
  *                       type: integer
  */
 router.get('/', getAllPatients);
+// Must be before /:id to avoid matching "export" as an id.
+router.post('/export', exportPatients);
 
 /**
  * @swagger

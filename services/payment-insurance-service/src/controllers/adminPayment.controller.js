@@ -475,6 +475,39 @@ async function getAdminDashboardAnalytics(req, res) {
 
   const twelveMonthsStart = monthsRange[0].start;
 
+  // Validate optional custom date range
+  let parsedStart = null;
+  let parsedEnd = null;
+  if (startDate) {
+    parsedStart = new Date(startDate);
+    if (Number.isNaN(parsedStart.getTime())) {
+      return res.status(400).json({ success: false, message: 'Invalid startDate' });
+    }
+    if (typeof startDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(startDate.trim())) {
+      parsedStart = new Date(`${startDate.trim()}T00:00:00.000Z`);
+    }
+  }
+  if (endDate) {
+    parsedEnd = new Date(endDate);
+    if (Number.isNaN(parsedEnd.getTime())) {
+      return res.status(400).json({ success: false, message: 'Invalid endDate' });
+    }
+    if (typeof endDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(endDate.trim())) {
+      parsedEnd = new Date(`${endDate.trim()}T23:59:59.999Z`);
+    }
+  }
+  if (parsedStart && parsedEnd && parsedStart > parsedEnd) {
+    return res.status(400).json({ success: false, message: 'Start date must be on or before end date.' });
+  }
+
+  const hasCustomRange = Boolean(parsedStart || parsedEnd);
+  const transactionDateFilter = hasCustomRange
+    ? {
+        ...(parsedStart && { gte: parsedStart }),
+        ...(parsedEnd && { lte: parsedEnd }),
+      }
+    : { gte: twelveMonthsStart };
+
   // Run aggregations and fetch transactions in parallel
   const [
     todayAgg,
@@ -511,7 +544,7 @@ async function getAdminDashboardAnalytics(req, res) {
     prisma.transaction.findMany({
       where: {
         status: { in: validStatuses },
-        createdAt: { gte: twelveMonthsStart },
+        createdAt: transactionDateFilter,
       },
       select: {
         grossAmount: true,
@@ -548,25 +581,73 @@ async function getAdminDashboardAnalytics(req, res) {
     ? Number((((thisMonthRevenue - lastYearRevenue) / lastYearRevenue) * 100).toFixed(1))
     : (thisMonthRevenue > 0 ? 100 : 0);
 
-  // 1. Revenue Trend (12 Months)
-  const trendMap = {};
-  for (const m of monthsRange) {
-    trendMap[m.key] = { month: m.month, year: m.year, revenue: 0, consultations: 0 };
-  }
-  for (const tx of recentTransactions) {
-    const d = new Date(tx.createdAt);
-    const k = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
-    if (trendMap[k]) {
-      trendMap[k].revenue += Number(tx.grossAmount || 0);
-      trendMap[k].consultations += 1;
+  // 1. Revenue Trend (daily for short ranges <= 35 days, monthly otherwise)
+  let revenueTrend;
+  const rangeStart = parsedStart || twelveMonthsStart;
+  const rangeEnd = parsedEnd || now;
+  const diffDays = Math.ceil((rangeEnd - rangeStart) / (1000 * 60 * 60 * 24));
+
+  if (hasCustomRange && diffDays <= 35) {
+    const dayBuckets = [];
+    const dayMap = {};
+    const cursor = new Date(rangeStart.getFullYear(), rangeStart.getMonth(), rangeStart.getDate());
+    const lastDay = new Date(rangeEnd.getFullYear(), rangeEnd.getMonth(), rangeEnd.getDate());
+    while (cursor <= lastDay) {
+      const key = `${cursor.getFullYear()}-${String(cursor.getMonth() + 1).padStart(2, '0')}-${String(cursor.getDate()).padStart(2, '0')}`;
+      const label = `${cursor.getDate()} ${monthNames[cursor.getMonth()]}`;
+      dayBuckets.push({ key, month: label, year: cursor.getFullYear() });
+      dayMap[key] = { revenue: 0, consultations: 0 };
+      cursor.setDate(cursor.getDate() + 1);
     }
+    for (const tx of recentTransactions) {
+      const d = new Date(tx.createdAt);
+      const k = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+      if (dayMap[k]) {
+        dayMap[k].revenue += Number(tx.grossAmount || 0);
+        dayMap[k].consultations += 1;
+      }
+    }
+    revenueTrend = dayBuckets.map((b) => ({
+      month: b.month,
+      year: b.year,
+      revenue: Math.round(dayMap[b.key].revenue),
+      consultations: dayMap[b.key].consultations,
+    }));
+  } else {
+    const activeMonths = [];
+    if (hasCustomRange) {
+      const cursor = new Date(rangeStart.getFullYear(), rangeStart.getMonth(), 1);
+      const lastMonth = new Date(rangeEnd.getFullYear(), rangeEnd.getMonth(), 1);
+      while (cursor <= lastMonth) {
+        activeMonths.push({
+          key: `${cursor.getFullYear()}-${String(cursor.getMonth() + 1).padStart(2, '0')}`,
+          month: monthNames[cursor.getMonth()],
+          year: cursor.getFullYear(),
+        });
+        cursor.setMonth(cursor.getMonth() + 1);
+      }
+    } else {
+      activeMonths.push(...monthsRange);
+    }
+    const trendMap = {};
+    for (const m of activeMonths) {
+      trendMap[m.key] = { month: m.month, year: m.year, revenue: 0, consultations: 0 };
+    }
+    for (const tx of recentTransactions) {
+      const d = new Date(tx.createdAt);
+      const k = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+      if (trendMap[k]) {
+        trendMap[k].revenue += Number(tx.grossAmount || 0);
+        trendMap[k].consultations += 1;
+      }
+    }
+    revenueTrend = activeMonths.map((m) => ({
+      month: m.month,
+      year: m.year,
+      revenue: Math.round(trendMap[m.key].revenue),
+      consultations: trendMap[m.key].consultations,
+    }));
   }
-  const revenueTrend = monthsRange.map((m) => ({
-    month: m.month,
-    year: m.year,
-    revenue: Math.round(trendMap[m.key].revenue),
-    consultations: trendMap[m.key].consultations,
-  }));
 
   // 2. Hospital Contribution
   const hospitalMap = {};

@@ -8,6 +8,7 @@ const {
   createDoctor,
   checkExists,
   getAllDoctors,
+  exportDoctors,
   getAvailability,
   setAvailability,
   getDoctorsByBulkIds,
@@ -56,8 +57,9 @@ const validate = require('../middleware/validation');
  */
 router.get('/search/specialization', searchDoctorsBySpecialization);
 
-// Must be before /:id to avoid matching "summary" as an id.
+// Must be before /:id to avoid matching "summary" or "export" as an id.
 router.get('/summary', getDoctorSummary);
+router.post('/export', exportDoctors);
 
 /**
  * @swagger

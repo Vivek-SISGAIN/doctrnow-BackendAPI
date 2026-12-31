@@ -5,6 +5,7 @@ const ApiError = require('../utils/ApiError');
 const asyncHandler = require('../utils/asyncHandler');
 const { publishAuditEvent, extractActor } = require('../utils/auditPublisher');
 const { collectPatientExportBundle, buildExportCsv } = require('../utils/gdprExport');
+const { buildPatientsCsv } = require('../utils/patientCsv');
 const axios = require('axios');
 
 const getAllPatients = asyncHandler(async (req, res) => {
@@ -18,11 +19,17 @@ const getAllPatients = asyncHandler(async (req, res) => {
     followUpStatus,
     status,
     nationality,
+    startDate,
+    endDate,
     page = 1,
     limit = 20,
     sortBy = 'recent',
     doctorId
   } = req.query;
+
+  if (startDate && endDate && new Date(startDate) > new Date(endDate)) {
+    throw ApiError.badRequest('Start date must be on or before end date.');
+  }
 
   let effectiveDoctorId = doctorId;
   const userRole = req.headers['x-user-role'];
@@ -57,7 +64,7 @@ const getAllPatients = asyncHandler(async (req, res) => {
   }
 
   const result = await patientService.findAll(
-    { search, gender, bloodGroup, maritalStatus, riskCategory, patientType, followUpStatus, status, nationality, ids },
+    { search, gender, bloodGroup, maritalStatus, riskCategory, patientType, followUpStatus, status, nationality, ids, startDate, endDate },
     { page: parseInt(page, 10), limit: parseInt(limit, 10) },
     sortBy
   );
@@ -624,8 +631,61 @@ const getAvatarUploadUrl = asyncHandler(async (req, res) => {
   });
 });
 
+const exportPatients = asyncHandler(async (req, res) => {
+  const userRole = req.headers['x-user-role'];
+  if (userRole !== 'SUPER_ADMIN') {
+    throw ApiError.forbidden('Only super admins can export patients');
+  }
+
+  const {
+    search,
+    gender,
+    bloodGroup,
+    maritalStatus,
+    riskCategory,
+    patientType,
+    followUpStatus,
+    status,
+    nationality,
+    startDate,
+    endDate,
+    sortBy = 'recent',
+  } = { ...req.query, ...req.body };
+
+  if (startDate && endDate && new Date(startDate) > new Date(endDate)) {
+    throw ApiError.badRequest('Start date must be on or before end date.');
+  }
+
+  const patients = await patientService.findAllForExport(
+    {
+      search,
+      gender,
+      bloodGroup,
+      maritalStatus,
+      riskCategory,
+      patientType,
+      followUpStatus,
+      status,
+      nationality,
+      startDate,
+      endDate,
+    },
+    sortBy
+  );
+
+  const csv = buildPatientsCsv(patients);
+  const filename = `patients-${new Date().toISOString().slice(0, 10)}.csv`;
+
+  res
+    .set('Cache-Control', 'no-store')
+    .attachment(filename)
+    .type('text/csv;charset=utf-8')
+    .send(`\uFEFF${csv}`);
+});
+
 module.exports = {
   getAllPatients,
+  exportPatients,
   getPatientById,
   getCurrentPatient,
   createCurrentPatient,

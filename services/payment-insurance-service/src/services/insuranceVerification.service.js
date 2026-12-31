@@ -795,10 +795,27 @@ async function listForPatient(patientId, { status, page = 1, limit = 50 } = {}) 
   };
 }
 
-async function listForAdmin({ hospitalId, status, page = 1, limit = 50 } = {}) {
+async function listForAdmin({ hospitalId, status, startDate, endDate, page = 1, limit = 50 } = {}) {
   const where = {};
   if (hospitalId) where.hospitalId = hospitalId;
   if (status) where.status = status;
+  if (startDate || endDate) {
+    where.createdAt = {};
+    if (startDate) {
+      const start = new Date(startDate);
+      if (!Number.isNaN(start.getTime())) where.createdAt.gte = start;
+    }
+    if (endDate) {
+      let end = new Date(endDate);
+      if (!Number.isNaN(end.getTime())) {
+        if (typeof endDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(endDate.trim())) {
+          end = new Date(`${endDate.trim()}T23:59:59.999Z`);
+        }
+        where.createdAt.lte = end;
+      }
+    }
+    if (Object.keys(where.createdAt).length === 0) delete where.createdAt;
+  }
 
   const safePage = Math.max(1, Number(page) || 1);
   const safeLimit = Math.min(100, Math.max(1, Number(limit) || 20));

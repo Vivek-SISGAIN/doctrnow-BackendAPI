@@ -80,7 +80,9 @@ class PatientService {
     followUpStatus,
     status,
     nationality,
-    ids
+    ids,
+    startDate,
+    endDate
   }) {
     const where = {};
     
@@ -165,6 +167,28 @@ class PatientService {
       where.followUpStatus = followUpStatus;
     }
 
+    if (startDate || endDate) {
+      where.createdAt = {};
+      if (startDate) {
+        const start = new Date(startDate);
+        if (!Number.isNaN(start.getTime())) {
+          where.createdAt.gte = start;
+        }
+      }
+      if (endDate) {
+        let end = new Date(endDate);
+        if (!Number.isNaN(end.getTime())) {
+          if (typeof endDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(endDate.trim())) {
+            end = new Date(`${endDate.trim()}T23:59:59.999Z`);
+          }
+          where.createdAt.lte = end;
+        }
+      }
+      if (Object.keys(where.createdAt).length === 0) {
+        delete where.createdAt;
+      }
+    }
+
     return where;
   }
 
@@ -226,6 +250,36 @@ class PatientService {
         totalPages: Math.ceil(total / limit)
       }
     };
+  }
+
+  /**
+   * Find all patients matching filters for CSV export (no pagination)
+   */
+  async findAllForExport(filters = {}, sortBy = 'recent') {
+    const where = this.buildWhereClause(filters);
+
+    let orderBy = {};
+    switch (sortBy) {
+      case 'recent':
+        orderBy = { lastVisit: 'desc' };
+        break;
+      case 'name':
+        orderBy = { firstName: 'asc' };
+        break;
+      case 'visits':
+        orderBy = { totalVisits: 'desc' };
+        break;
+      case 'risk-high':
+        orderBy = [{ riskCategory: 'desc' }, { createdAt: 'desc' }];
+        break;
+      case 'risk-low':
+        orderBy = [{ riskCategory: 'asc' }, { createdAt: 'desc' }];
+        break;
+      default:
+        orderBy = { createdAt: 'desc' };
+    }
+
+    return prisma.patient.findMany({ where, orderBy });
   }
 
   /**

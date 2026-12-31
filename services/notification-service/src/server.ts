@@ -6,6 +6,7 @@ import app from './app';
 import { initializeSockets } from './sockets';
 import { connectRabbitMQ } from './config/rabbitmq';
 import { startWorkers } from './workers';
+import { startBroadcastScheduler } from './workers/broadcastScheduler.worker';
 
 const PORT = process.env.PORT || 3008;
 const server = http.createServer(app);
@@ -18,8 +19,9 @@ const startServer = async () => {
     // 2. Initialize Socket.IO
     initializeSockets(server);
 
-    // 3. Start Workers
+    // 3. Start Workers & Broadcast Scheduler
     await startWorkers();
+    startBroadcastScheduler();
 
     // 4. Start HTTP Server
     server.listen(PORT, () => {

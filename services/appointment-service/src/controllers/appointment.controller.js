@@ -202,7 +202,7 @@ const getAllAppointments = asyncHandler(async (req, res) => {
   if (specialty) {
     try {
       const docsRes = await axios.get(`${baseUrl}profiles/doctors/`, {
-        params: { specialization: specialty, limit: 1000 },
+        params: { specialty, limit: 1000 },
         headers: { Authorization: authHeader },
       });
       const matchedDoctorIds = docsRes.data?.data?.map((d) => d.id) || [];
@@ -365,6 +365,78 @@ const getAllAppointments = asyncHandler(async (req, res) => {
     data: transformedAppointments,
     pagination: result.pagination,
   });
+});
+
+const exportAllAppointments = asyncHandler(async (req, res) => {
+  const userRole = req.headers["x-user-role"];
+  if (userRole !== "SUPER_ADMIN") {
+    throw ApiError.forbidden("Only super admins can export appointments");
+  }
+
+  const { filters = {}, appointmentIds } = req.body || {};
+  const {
+    search,
+    status,
+    paymentStatus,
+    consultationType,
+    hospitalId,
+    doctorId,
+    specialty,
+    startDate,
+    endDate,
+  } = { ...req.query, ...filters };
+
+  if (startDate && endDate && new Date(startDate) > new Date(endDate)) {
+    throw ApiError.badRequest("Start date must be on or before end date.");
+  }
+
+  const authorization = req.headers.authorization;
+  let finalDoctorId = doctorId;
+  if (specialty) {
+    try {
+      const docsRes = await axios.get(`${baseUrl}profiles/doctors/`, {
+        params: { specialty, limit: 1000 },
+        headers: { Authorization: authorization },
+      });
+      const matchedDoctorIds = docsRes.data?.data?.map((d) => d.id) || [];
+      if (doctorId) {
+        finalDoctorId = matchedDoctorIds.includes(doctorId) ? doctorId : [];
+      } else {
+        finalDoctorId = matchedDoctorIds;
+      }
+    } catch (err) {
+      console.error("[appointments] Failed to fetch specialty doctors for export:", err.message);
+      finalDoctorId = [];
+    }
+  }
+
+  const appliedFilters = {
+    ...(search && { search }),
+    ...(status && { status }),
+    ...(paymentStatus && { paymentStatus }),
+    ...(consultationType && { consultationType }),
+    ...(hospitalId && { hospitalId }),
+    ...(finalDoctorId !== undefined && { doctorId: finalDoctorId }),
+    ...(startDate && { startDate }),
+    ...(endDate && { endDate }),
+  };
+
+  const csv = Array.isArray(finalDoctorId) && finalDoctorId.length === 0
+    ? await buildAppointmentCsv({
+        appointmentIds,
+        findRows: async () => [],
+        findPatients: async () => ({}),
+        findDoctors: async () => ({}),
+      })
+    : await buildAppointmentCsv({
+        appointmentIds,
+        findRows: (take) => appointmentService.findExportRows(appliedFilters, appointmentIds, take),
+        findPatients: (ids) => loadAppointmentProfiles(ids, "patients", authorization),
+        findDoctors: (ids) => loadAppointmentProfiles(ids, "doctors", authorization),
+      });
+
+  const filename = `appointments-${new Date().toISOString().slice(0, 10)}.csv`;
+  res.set("Cache-Control", "no-store").attachment(filename).type("text/csv;charset=utf-8").send(`\uFEFF${csv}`);
 });
 
 const exportAppointments = asyncHandler(async (req, res) => {
@@ -1067,6 +1139,7 @@ const exportAppointmentIcs = asyncHandler(async (req, res) => {
 
 module.exports = {
   exportAppointments,
+  exportAllAppointments,
   exportHospitalPatients,
   exportAppointmentIcs,
   getHospitalPatientSummary,

@@ -73,9 +73,23 @@ export class NotificationController {
 
   @Post('notifications/broadcast')
   @Roles(UserRole.PATIENT, UserRole.DOCTOR, UserRole.HOSPITAL_ADMIN, UserRole.SUPER_ADMIN)
-  @ApiOperation({ summary: 'Create a broadcast notification' })
+  @ApiOperation({ summary: 'Create or schedule a broadcast notification' })
   async createBroadcastNotification(@Req() req: Request, @Res() res: Response): Promise<void> {
     return this.proxyRequest(req, res, '/api/notifications/broadcast');
+  }
+
+  @Get('notifications/broadcasts')
+  @Roles(UserRole.HOSPITAL_ADMIN, UserRole.SUPER_ADMIN)
+  @ApiOperation({ summary: 'List sent and scheduled broadcasts' })
+  async listBroadcasts(@Req() req: Request, @Res() res: Response): Promise<void> {
+    return this.proxyRequest(req, res, '/api/notifications/broadcasts');
+  }
+
+  @Delete('notifications/broadcasts/:id')
+  @Roles(UserRole.HOSPITAL_ADMIN, UserRole.SUPER_ADMIN)
+  @ApiOperation({ summary: 'Cancel a scheduled broadcast' })
+  async cancelBroadcast(@Req() req: Request, @Res() res: Response): Promise<void> {
+    return this.proxyToService(req, res, '/api/v1/notifications', '/api/notifications');
   }
 
   @Public()

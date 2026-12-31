@@ -224,13 +224,16 @@ class DoctorService {
         switch (key) {
           case 'search':
             if (value) {
-              where.OR = [
-                { fullName: { contains: value, mode: 'insensitive' } },
-                { mobile: { contains: value, mode: 'insensitive' } },
-                { email: { contains: value, mode: 'insensitive' } },
-                { licenseNumber: { contains: value, mode: 'insensitive' } },
-                { primarySpecialization: { contains: value, mode: 'insensitive' } }
-              ];
+              where.AND = where.AND || [];
+              where.AND.push({
+                OR: [
+                  { fullName: { contains: value, mode: 'insensitive' } },
+                  { mobile: { contains: value, mode: 'insensitive' } },
+                  { email: { contains: value, mode: 'insensitive' } },
+                  { licenseNumber: { contains: value, mode: 'insensitive' } },
+                  { primarySpecialization: { contains: value, mode: 'insensitive' } }
+                ]
+              });
             }
             break;
 
@@ -347,10 +350,13 @@ class DoctorService {
 
           case 'hospitalId':
             if (value) {
-              where.OR = [
-                { hospitalId: value },
-                { assignedHospitalIds: { has: value } }
-              ];
+              where.AND = where.AND || [];
+              where.AND.push({
+                OR: [
+                  { hospitalId: value },
+                  { assignedHospitalIds: { has: value } }
+                ]
+              });
             }
             break;
 
@@ -577,6 +583,41 @@ class DoctorService {
         totalPages: Math.ceil(total / limit)
       }
     };
+  }
+
+  /**
+   * Find all doctors matching filters for CSV export (no pagination)
+   */
+  async findAllForExport(filters = {}, sortBy = 'recent') {
+    const filteredHospitalIds = await this._fetchHospitalIdsByFilters(filters);
+    const where = this.buildWhereClause(filters);
+
+    const effectiveStartDate = filters.startDate || filters.fromDate || filters.from || filters.dateFrom;
+    const effectiveEndDate = filters.endDate || filters.toDate || filters.to || filters.dateTo;
+    const isExplicitDbDateField = filters.dateField && ['createdAt', 'updatedAt', 'licenseExpiry'].includes(filters.dateField);
+
+    if ((effectiveStartDate || effectiveEndDate) && !isExplicitDbDateField) {
+      const slotDoctorIds = await this._fetchDoctorIdsWithAvailableSlots(effectiveStartDate, effectiveEndDate);
+      if (Array.isArray(slotDoctorIds)) {
+        if (slotDoctorIds.length === 0) return [];
+        where.id = { in: slotDoctorIds };
+      }
+    }
+
+    if (filteredHospitalIds !== null) {
+      if (filteredHospitalIds.length === 0) return [];
+      where.AND = where.AND || [];
+      where.AND.push({
+        OR: [
+          { hospitalId: { in: filteredHospitalIds } },
+          { assignedHospitalIds: { hasSome: filteredHospitalIds } }
+        ]
+      });
+    }
+
+    const orderBy = this.buildOrderBy(sortBy);
+    const doctors = await prisma.doctor.findMany({ where, orderBy });
+    return this._attachRatings(doctors);
   }
 
   searchBySpecialization(query) {

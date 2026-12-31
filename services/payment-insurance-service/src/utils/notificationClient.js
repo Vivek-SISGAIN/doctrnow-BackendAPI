@@ -32,7 +32,9 @@ async function sendToUser(userId, title, body, payload = {}) {
         { headers: internalHeaders(), timeout: 3500 }
       );
       return;
-    } catch (_) {}
+    } catch (err) {
+      console.warn(`[notificationClient] request failed (${url}):`, err?.response?.status || err.message);
+    }
   }
 }
 
@@ -47,7 +49,9 @@ async function resolvePatientContact(patientId) {
       if (p?.userId || p?.email) {
         return { userId: p.userId || patientId, email: p.email || null };
       }
-    } catch (_) {}
+    } catch (err) {
+      console.warn(`[notificationClient] request failed (${url}):`, err?.response?.status || err.message);
+    }
   }
   return { userId: patientId, email: null };
 }
@@ -75,7 +79,9 @@ async function fetchAdminContacts(path) {
         }
         return contacts;
       }
-    } catch (_) {}
+    } catch (err) {
+      console.warn(`[notificationClient] request failed (${url}):`, err?.response?.status || err.message);
+    }
   }
   return [];
 }
