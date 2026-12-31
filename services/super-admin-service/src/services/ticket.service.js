@@ -201,7 +201,7 @@ class TicketService {
    * - HOSPITAL_ADMIN: scope="hospital" (their doctors' L1 tickets) or scope="mine" (own tickets to Super Admin).
    * - SUPER_ADMIN: targetScope="SUPER_ADMIN" (Patients, Hospital Admins, escalated Doctor tickets, platform bugs).
    */
-  async getTickets({ userId, role, status, category, priority, search, scope, filterUserRole, page = 1, limit = 20 }) {
+  async getTickets({ userId, role, status, category, priority, search, scope, filterUserRole, startDate, endDate, page = 1, limit = 20 }) {
     const skip = (page - 1) * limit;
     const where = await this._buildAccessWhere({ userId, role, scope });
 
@@ -210,6 +210,24 @@ class TicketService {
     if (category) where.category = toCategoryEnum(category);
     if (filterUserRole && (role || "").toUpperCase() === "SUPER_ADMIN") {
       where.userRole = filterUserRole;
+    }
+
+    if (startDate || endDate) {
+      where.createdAt = {};
+      if (startDate) {
+        const start = new Date(startDate);
+        if (!Number.isNaN(start.getTime())) where.createdAt.gte = start;
+      }
+      if (endDate) {
+        let end = new Date(endDate);
+        if (!Number.isNaN(end.getTime())) {
+          if (typeof endDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(endDate.trim())) {
+            end = new Date(`${endDate.trim()}T23:59:59.999Z`);
+          }
+          where.createdAt.lte = end;
+        }
+      }
+      if (Object.keys(where.createdAt).length === 0) delete where.createdAt;
     }
 
     if (search) {

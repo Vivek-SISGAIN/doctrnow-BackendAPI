@@ -3,6 +3,7 @@
 const prisma = require('../config/prismaClient');
 const { rejectIfNotSuperAdmin, getPagination } = require('../utils/roleGuards');
 const { evaluateCancellationRefund, executeRefundWorkflow } = require('../services/refundEngine.service');
+const { notifyRefundCompleted } = require('../utils/notificationClient');
 const axios = require('axios');
 
 const APPOINTMENT_URL = process.env.APPOINTMENT_SERVICE_URL;
@@ -191,6 +192,13 @@ async function handleAppointmentCancellationRefund(req, res) {
       autoApprove: evaluation.outcomeStatus === 'APPROVED',
     });
 
+    notifyRefundCompleted({
+      transaction,
+      refundAmount: evaluation.refundableAmount,
+    }).catch((err) => {
+      console.warn('[handleAppointmentCancellationRefund] notification dispatch failed:', err.message);
+    });
+
     return res.status(200).json({
       success: true,
       processed: true,
@@ -246,6 +254,16 @@ async function issueRefund(req, res) {
       initiatedByRole: req.headers['x-user-role'] || 'SUPER_ADMIN',
       autoApprove: autoApprove !== false,
     });
+
+    const tx = await prisma.transaction.findUnique({ where: { id: transactionId } });
+    if (tx) {
+      notifyRefundCompleted({
+        transaction: tx,
+        refundAmount: Number(amount),
+      }).catch((err) => {
+        console.warn('[issueRefund] notification dispatch failed:', err.message);
+      });
+    }
 
     return res.status(201).json({ success: true, data: result });
   } catch (err) {

@@ -30,7 +30,9 @@ async function sendToUser(userId, title, body, payload = {}) {
         { headers: internalHeaders(), timeout: 3500 }
       );
       return;
-    } catch (_) {}
+    } catch (err) {
+      console.warn(`[notificationClient] request failed (${url}):`, err?.response?.status || err.message);
+    }
   }
 }
 
@@ -43,7 +45,9 @@ async function resolvePatientUserId(patientId) {
       const res = await axios.get(url, { headers: internalHeaders(), timeout: 2500 });
       const p = res.data?.data ?? res.data;
       if (p?.userId) return p.userId;
-    } catch (_) {}
+    } catch (err) {
+      console.warn(`[notificationClient] request failed (${url}):`, err?.response?.status || err.message);
+    }
   }
   return patientId;
 }
@@ -58,7 +62,9 @@ async function fetchAdminUserIds(path) {
       if (Array.isArray(list)) {
         return [...new Set(list.map((a) => a?.userId).filter(Boolean))];
       }
-    } catch (_) {}
+    } catch (err) {
+      console.warn(`[notificationClient] request failed (${url}):`, err?.response?.status || err.message);
+    }
   }
   return [];
 }

@@ -59,7 +59,25 @@ class TicketController {
     const userId = req.headers["x-user-id"];
     const role = req.headers["x-user-role"];
 
-    const { status, category, priority, search, scope, userRole: filterUserRole, page = 1, limit = 20 } = req.query;
+    const {
+      status,
+      category,
+      priority,
+      search,
+      scope,
+      userRole: filterUserRole,
+      startDate,
+      endDate,
+      page = 1,
+      limit = 20,
+    } = req.query;
+
+    if (startDate && endDate && new Date(startDate) > new Date(endDate)) {
+      return res.status(400).json({
+        success: false,
+        message: "Start date must be on or before end date.",
+      });
+    }
 
     const result = await ticketService.getTickets({
       userId,
@@ -70,6 +88,8 @@ class TicketController {
       search,
       scope,
       filterUserRole,
+      startDate,
+      endDate,
       page: Number(page),
       limit: Number(limit),
     });

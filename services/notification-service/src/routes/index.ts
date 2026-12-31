@@ -4,6 +4,8 @@ import {
   createSingleNotification,
   createBulkNotification,
   createBroadcastNotification,
+  listBroadcasts,
+  cancelBroadcast,
   broadcastBannerNotification,
   listNotifications,
   markNotificationAsRead,
@@ -24,6 +26,8 @@ router.post("/notifications/single", createSingleNotification);
 router.post("/notifications/bulk", createBulkNotification);
 router.post("/notifications/banner-broadcast", broadcastBannerNotification);
 router.post("/notifications/broadcast", createBroadcastNotification);
+router.get("/notifications/broadcasts", listBroadcasts);
+router.delete("/notifications/broadcasts/:id", cancelBroadcast);
 router.get("/notifications", listNotifications);
 router.patch("/notifications/read-all", markAllNotificationsAsRead);
 router.patch("/notifications/:id/read", markNotificationAsRead);

@@ -166,10 +166,15 @@ class InsuranceController {
     try {
       if (!requireSuperAdmin(req, res)) return;
 
-      const { hospitalId, status, page, limit } = req.query;
+      const { hospitalId, status, startDate, endDate, page, limit } = req.query;
+      if (startDate && endDate && new Date(startDate) > new Date(endDate)) {
+        return res.status(400).json({ success: false, message: 'Start date must be on or before end date.' });
+      }
       const data = await insuranceVerificationService.listForAdmin({
         hospitalId,
         status,
+        startDate,
+        endDate,
         page,
         limit,
       });

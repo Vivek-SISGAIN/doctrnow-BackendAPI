@@ -6,6 +6,7 @@ import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { SkipThrottle } from '@nestjs/throttler';
 
 const CSV_EXPORT_PATHS = [
+  '/api/appointments/export',
   '/api/appointments/hospital/export',
   '/api/appointments/hospital/patients/export',
 ];

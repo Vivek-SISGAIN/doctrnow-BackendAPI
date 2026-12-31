@@ -8,6 +8,7 @@ const {
   createAppointment,
   updateAppointment,
   exportAppointments,
+  exportAllAppointments,
   exportHospitalPatients,
   cancelAppointment,
   previewCancellation,
@@ -112,6 +113,9 @@ router.get("/", getAllAppointments);
 
 /** GET /api/appointments/stats/doctor/:doctorId */
 router.get("/stats/doctor/:doctorId", getDoctorAppointmentStats);
+
+/** Super Admin CSV export - must be before /:id to avoid matching as id */
+router.post("/export", exportAllAppointments);
 
 /** GET /api/appointments/hospital/summary - must be before /:id to avoid matching as id */
 router.post("/hospital/export", validate(exportAppointmentsSchema), exportAppointments);

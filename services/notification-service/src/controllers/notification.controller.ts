@@ -1,5 +1,6 @@
 import { Request, Response } from "express";
 import { NotificationService } from "../services/notification.service";
+import { BroadcastService } from "../services/broadcast.service";
 import { emailService } from "../services/email.service";
 import { emitBannerEvent } from "../sockets";
 
@@ -131,7 +132,8 @@ export const createBroadcastNotification = async (
   res: Response,
 ) => {
   try {
-    const { roles, channels, title, body, payload, hospitalId } = req.body;
+    const { roles, channels, title, body, payload, hospitalId, scheduledAt } =
+      req.body;
     const normalizedRoles = Array.isArray(roles)
       ? [
           ...new Set(
@@ -152,27 +154,113 @@ export const createBroadcastNotification = async (
     if (!title || !body) {
       return res.status(400).json({ error: "title and body are required" });
     }
-    console.log("request recived for broadcast notification", req.headers);
-    const notifications =
-      await NotificationService.createBroadcastNotifications(
-        normalizedRoles,
-        normalizedChannels,
-        String(title),
-        String(body),
+
+    const createdBy = req.headers["x-user-id"]
+      ? String(req.headers["x-user-id"])
+      : undefined;
+
+    if (scheduledAt) {
+      const parsedDate = new Date(scheduledAt);
+      if (Number.isNaN(parsedDate.getTime())) {
+        return res
+          .status(400)
+          .json({ error: "scheduledAt must be a valid ISO date string" });
+      }
+      if (parsedDate.getTime() <= Date.now()) {
+        return res
+          .status(400)
+          .json({ error: "scheduledAt must be in the future" });
+      }
+
+      const broadcast = await BroadcastService.scheduleBroadcast({
+        roles: normalizedRoles,
+        channels: normalizedChannels,
+        title: String(title),
+        body: String(body),
         payload,
-        hospitalId ? String(hospitalId) : undefined,
-      );
+        hospitalId: hospitalId ? String(hospitalId) : undefined,
+        scheduledAt: parsedDate,
+        createdBy,
+      });
+
+      return res.status(201).json({
+        message: "Broadcast scheduled successfully",
+        data: broadcast,
+      });
+    }
+
+    console.log("request recived for broadcast notification", req.headers);
+    const { broadcast, recipientCount } =
+      await BroadcastService.createAndSendBroadcast({
+        roles: normalizedRoles,
+        channels: normalizedChannels,
+        title: String(title),
+        body: String(body),
+        payload,
+        hospitalId: hospitalId ? String(hospitalId) : undefined,
+        createdBy,
+      });
 
     return res.status(201).json({
-      message: "Broadcast notifications created and scheduled",
-      count: notifications.length,
-      data: notifications,
+      message: "Broadcast notifications created and sent",
+      count: recipientCount,
+      data: broadcast,
     });
   } catch (error: any) {
     console.error(
       "[NotificationController] createBroadcastNotification error:",
       error,
     );
+    return res.status(500).json({ error: "Internal server error" });
+  }
+};
+
+export const listBroadcasts = async (req: Request, res: Response) => {
+  try {
+    const page = Number(req.query.page ?? 1);
+    const limit = Number(req.query.limit ?? 50);
+
+    const { broadcasts, total } = await BroadcastService.listBroadcasts({
+      page: Number.isFinite(page) ? page : 1,
+      limit: Number.isFinite(limit) ? limit : 50,
+    });
+
+    return res.status(200).json({
+      success: true,
+      data: broadcasts,
+      meta: {
+        total,
+        page: Number.isFinite(page) ? page : 1,
+        limit: Number.isFinite(limit) ? limit : 50,
+      },
+    });
+  } catch (error) {
+    console.error("[NotificationController] listBroadcasts error:", error);
+    return res.status(500).json({ error: "Internal server error" });
+  }
+};
+
+export const cancelBroadcast = async (req: Request, res: Response) => {
+  try {
+    const id = String(req.params.id || "");
+    if (!id) {
+      return res.status(400).json({ error: "Broadcast id is required" });
+    }
+
+    const cancelled = await BroadcastService.cancelBroadcast(id);
+    if (!cancelled) {
+      return res
+        .status(404)
+        .json({ error: "Scheduled broadcast not found or already processed" });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Broadcast cancelled",
+      data: cancelled,
+    });
+  } catch (error) {
+    console.error("[NotificationController] cancelBroadcast error:", error);
     return res.status(500).json({ error: "Internal server error" });
   }
 };
